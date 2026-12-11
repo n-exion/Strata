@@ -800,8 +800,8 @@ MTP_SPEC_BY_CARD: dict = {}
 MTP_SPEC_MIN_P = 0.5
 
 
-#: K by (source, backend) where it is not MTP_SPEC_DEFAULT: a .strata tier on a Mac keeps `--spec 2` with the drafter (Q4-METAL's measurements: Compact 81-86 tok/s without MTP, 124-137 with)
-MTP_SPEC_BY_SOURCE_BACKEND = {("strata", "metal"): 2}
+#: K by (source, backend) where it is not MTP_SPEC_DEFAULT: a .strata tier on a Mac uses `--spec 3` with the drafter (measured on M5 Max 128 GB: Ultra serial 103.8 -> 114.4 tok/s, mixed 91.8 -> 95.5 tok/s)
+MTP_SPEC_BY_SOURCE_BACKEND = {("strata", "metal"): 3}
 
 
 def mtp_spec_k(card_name: str | None = None, build: str | None = None, backend: str | None = None) -> int:

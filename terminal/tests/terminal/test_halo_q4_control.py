@@ -86,9 +86,13 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
             self.assertFalse(F.halo_q4_active(backend))
             self.assertIs(F.STRATA_BUILD_FLAG_READY["parallel"], False)
             self.assertFalse(F.strata_parallel_ready(backend))
-            self.assertFalse(F.parallel_offered("Ultra", backend))
+            if str(backend or "").lower() == "metal":
+                self.assertTrue(F.parallel_offered("Ultra", backend))
+                self.assertEqual(F.parallel_args(32, "Ultra", backend), ["--batch", "8"])
+            else:
+                self.assertFalse(F.parallel_offered("Ultra", backend))
+                self.assertEqual(F.parallel_args(32, "Ultra", backend), [])
             self.assertEqual(F.parallel_for("Ultra", 96.0, 32768, False, backend=backend), 1)
-            self.assertEqual(F.parallel_args(32, "Ultra", backend), [])
             self.assertNotIn("--ple-io", F.STRATA_SERVE_FLAGS)
             self.assertNotIn("--mtp-screen", F.STRATA_SERVE_FLAGS)
             self.assertIn("--ple-io", F.STRATA_SERVE_IGNORED)
@@ -207,7 +211,7 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
         for tier in F.BUILDS:
             self.assertTrue(F.parallel_offered(tier, "hip"), tier)
             self.assertFalse(F.parallel_offered(tier, "cuda"), tier)
-            self.assertFalse(F.parallel_offered(tier, "metal"), tier)
+            self.assertTrue(F.parallel_offered(tier, "metal"), tier)
         for gguf in F.GGUF_BUILDS:
             self.assertFalse(F.parallel_offered(gguf, "hip"), gguf)
             self.assertEqual(F.parallel_for(gguf, 96.0, 32768, False, backend="hip"), 1, gguf)

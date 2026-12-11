@@ -90,7 +90,9 @@ kernel void ple_conv_add(device const float* hist [[buffer(0)]], device const fl
     for (int k = 0; k < 4; ++k) {
         float v;
         if (ple_rows) {
-            v = k == 3 ? norm_w[t * hcd + ch] : hist[uint(9 - (3 - k) * 3) + 9 * ch];
+            const uint first = rinfo[72 + t];
+            const int p = int(t - first) - (3 - k) * 3;
+            v = p >= 0 ? norm_w[(first + uint(p)) * hcd + ch] : hist[uint(9 + p) + 9 * ch];
         } else {
             const int p = int(t) - (3 - k) * 3;   // the row this tap reads: < 0 = the committed history
             v = p >= 0 ? norm_w[uint(p) * hcd + ch] : hist[uint(9 + p) + 9 * ch];

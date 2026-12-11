@@ -96,7 +96,7 @@ class Programs(unittest.TestCase):
             self.assertEqual(paths["gguf"], root / "models" / "metal" / "compact" / "Compact.gguf")
             args = F.metal_engine_args(paths, "/m/PLE.gguf", 65536)
             self.assertEqual(args, ["--pack", str(paths["pack"]), "--native", str(paths["gguf"]), "--native-dense-gguf", str(paths["gguf"]), "--ple-gguf", "/m/PLE.gguf",
-                                    "--expert-profile", str(paths["profile"]), "--expert-cache", "64", "--mmap-experts", "--prefill", "auto", "--spec", "2", "--max-context", "65536"])
+                                    "--expert-profile", str(paths["profile"]), "--expert-cache", "64", "--mmap-experts", "--prefill", "auto", "--spec", "3", "--max-context", "65536"])
             with_pics = F.metal_engine_args(paths, "/m/PLE.gguf", 8192, True)
             self.assertEqual(with_pics[with_pics.index("--vision"):][:2], ["--vision", "--max-context"])
             self.assertNotIn("--kv", with_pics)                                                       # the Metal window keeps the K/V cache in int8 only and ignores --kv
@@ -247,10 +247,10 @@ class Install(unittest.TestCase):
         self.assertEqual(cfg["exe"], F.exe_reference("Compact", "metal"))                                         # the component's own program `strata`
         self.assertEqual((cfg["arch"], cfg["model_name"], cfg["backend"], cfg["drafting"]), (F.ARCH, "qwen4-35b-a3b-compact", "metal", "off"))
         self.assertEqual(cfg["args"], F.metal_engine_args(paths, folder / F.ple_file("Q4"), 65536, True))
-        self.assertEqual(cfg["env"], {"STRATA_METAL_STREAM": "0", "STRATA_HC_Q8": "0", "STRATA_PREFILL_CPU_SHARE": "0"})
+        self.assertEqual(cfg["env"], {"STRATA_METAL_STREAM": "0", "STRATA_HC_Q8": "1", "STRATA_PREFILL_CPU_SHARE": "0"})
         self.assertEqual(cfg["tokenizer"], str(paths["pack"] / "tokenizer"))
         self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(paths["mtp_rt"]))
-        self.assertEqual((cfg[F.MTP_MODE_KEY], cfg[F.MTP_SPEC_CONFIG_KEY]), ("auto", 2))                          # on by default; the depth stays 2 on this path
+        self.assertEqual((cfg[F.MTP_MODE_KEY], cfg[F.MTP_SPEC_CONFIG_KEY]), ("auto", 3))                          # on by default; depth 3 measured on M5 Max
         self.assertEqual(cfg[F.EFFORT_CONFIG_KEY], F.DEFAULT_EFFORT)
         self.assertEqual(cfg["args"].count("--vision"), 1)                                                        # a bare flag: the reader is the "vision" section
         self.assertEqual(cfg["args"][cfg["args"].index("--vision") + 1].startswith("--"), True)
@@ -374,8 +374,8 @@ class Fit(unittest.TestCase):
         self.assertEqual(qwen4_fit.rows(24.0, 64), qwen4_fit.rows(24.0, 64, backend="cuda"))
         self.assertEqual(qwen4_fit.recommend(None, 64, unified=True), qwen4_fit.recommend(None, 64, unified=True, backend="cuda"))
 
-    def test_the_draft_depth_is_two_on_a_mac_tier_and_three_elsewhere(self):
-        self.assertEqual(qwen4_fit.mtp_spec_k("Apple M5 Max", "Compact", "metal"), 2)
+    def test_the_draft_depth_is_three_on_a_mac_tier_and_elsewhere(self):
+        self.assertEqual(qwen4_fit.mtp_spec_k("Apple M5 Max", "Compact", "metal"), 3)
         self.assertEqual(qwen4_fit.mtp_spec_k("RTX 3060", F.GGUF_BUILD, "cuda"), 3)
         self.assertEqual(qwen4_fit.mtp_spec_k("RTX 3060"), 3)
         self.assertEqual(qwen4_fit.mtp_spec_k(None, F.GGUF_BUILD, "metal"), 3)
@@ -443,7 +443,7 @@ class Adopt(unittest.TestCase):
             self.assertNotIn("--kv", cfg["args"])
             self.assertEqual(cfg["env"], F.METAL_ENV)
             self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(paths["mtp_rt"]))
-            self.assertEqual(cfg[F.MTP_SPEC_CONFIG_KEY], 2)
+            self.assertEqual(cfg[F.MTP_SPEC_CONFIG_KEY], 3)
             self.assertEqual(cfg["backend"], "metal")
 
     def test_adopt_says_what_is_missing(self):

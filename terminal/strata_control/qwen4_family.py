@@ -314,6 +314,7 @@ def loop_engine_args(path, build=None, backend=None, *, env: dict | None = None,
 #: a reply gets under 12 tok/s); a person may ask for more, and the start says "replies get slower" (and "experts move to RAM" when the experts and the slots no longer fit the card).
 PARALLEL_CHOICES = (1, 2, 4, 8, 16, 32, 64)
 PARALLEL_MAX = 64
+METAL_PARALLEL_MAX = 8
 PARALLEL_DEFAULT_CAP = 16
 #: THE default number of requests (Q4-CORE's measured rule, A6000, int8 K/V): N0 = clamp(1 + floor((V - W - 0.625) / S(C)), 1, 16) with V = the card's free GiB after the trunk (`parallel_free_gib`), W = the GiB of the
 #: tier's experts, 0.625 = the engine's 640 MiB floor, S(C) = 0.105 + max(0.078, 0.0107 * C) GiB a slot for a planned context of C thousand tokens (mixers' state 108 MiB, K/V 11 MiB a 1K tokens, a 2 MiB chunk a pool
@@ -552,7 +553,9 @@ def strata_vision_ready() -> bool:
 
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
-    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
+    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host once the engine takes the flag, or a .strata tier on Metal (`strata --batch N`)."""
+    if uses_metal_converter(build, backend):
+        return True
     return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs) and str(backend or "").lower() != "sycl"          # Intel Arc: no slots until a gate says so
 
 
@@ -643,13 +646,15 @@ def parallel_note(build, n, vram_gib=None, ctx=None) -> str | None:
 
 
 def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | None = None, archs=None) -> list[str]:
-    """`["--parallel", N]` for a .strata build's start when the engine takes it, Loop is off and N > 1 (clamped to PARALLEL_MAX); [] otherwise (one request at a time is the engine's default)."""
+    """`["--parallel", N]` for a .strata build's start when the engine takes it (`["--batch", N]` on Metal `strata`, clamped to METAL_PARALLEL_MAX = 8), Loop is off and N > 1 (clamped to PARALLEL_MAX); [] otherwise (one request at a time is the engine's default)."""
     try:
         n = int(n)
     except (TypeError, ValueError):
         return []
     if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs):
         return []
+    if uses_metal_converter(build, backend):
+        return ["--batch", str(min(n, METAL_PARALLEL_MAX))]
     return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
 
 
@@ -1118,8 +1123,8 @@ METAL_PROFILE_FILE = "profile.bin"
 #: the engine's start line on a Mac (Q4-METAL): strata --pack D/pack --native D/<Tier>.gguf --native-dense-gguf D/<Tier>.gguf --ple-gguf <PLE> --expert-profile D/profile.bin --expert-cache 64
 #: --mmap-experts --prefill auto --spec 2 [--mtp D/mtp/rt] --max-context N; the environment below is part of the recipe (measured on an M5 Max).
 METAL_RUN_ARGS = ["--expert-cache", "64", "--mmap-experts", "--prefill", "auto"]
-METAL_SPEC_ARGS = ["--spec", "2"]
-METAL_ENV = {"STRATA_METAL_STREAM": "0", "STRATA_HC_Q8": "0", "STRATA_PREFILL_CPU_SHARE": "0"}
+METAL_SPEC_ARGS = ["--spec", "3"]
+METAL_ENV = {"STRATA_METAL_STREAM": "0", "STRATA_HC_Q8": "1", "STRATA_PREFILL_CPU_SHARE": "0"}
 #: the tokenizer files the converter reads, by name, and where each sits in its HF directory (the repo's tokenizer/ folder is flat, the converter wants tokenizer-compat/ for three of them)
 HF_DIR_LAYOUT = {"tokenizer.json": "tokenizer-compat/tokenizer.json", "tokenizer_config.json": "tokenizer-compat/tokenizer_config.json",
                  "chat_template.jinja": "tokenizer-compat/chat_template.jinja", "generation_config.json": "generation_config.json"}
