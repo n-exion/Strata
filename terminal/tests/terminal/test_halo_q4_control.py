@@ -88,7 +88,7 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
             self.assertFalse(F.strata_parallel_ready(backend))
             if str(backend or "").lower() == "metal":
                 self.assertTrue(F.parallel_offered("Ultra", backend))
-                self.assertEqual(F.parallel_args(32, "Ultra", backend), ["--batch", "32"])
+                self.assertEqual(F.parallel_args(32, "Ultra", backend), ["--batch", "8"])
             else:
                 self.assertFalse(F.parallel_offered("Ultra", backend))
                 self.assertEqual(F.parallel_args(32, "Ultra", backend), [])

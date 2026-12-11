@@ -110,6 +110,7 @@ class Tables(unittest.TestCase):
         with ready(False):
             self.assertEqual(F.parallel_args(4, "Compact", "cuda"), [])              # not ready
             self.assertEqual(F.parallel_args(3, "Ultra", "metal"), ["--batch", "3"])
+            self.assertEqual(F.parallel_args(32, "Ultra", "metal"), ["--batch", "8"])
             self.assertEqual(F.parallel_args(3, "Ultra", "metal", loop_on=True), [])
         with ready(True):
             self.assertEqual(F.parallel_args(4, "Compact", "cuda"), ["--parallel", "4"])

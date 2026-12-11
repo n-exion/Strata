@@ -752,6 +752,21 @@ private:
         const int32_t* src = live != nullptr && live->mrope.bytes > 0 ? live->mrope.as<int32_t>() : g_mrope_host;
         if (b > a) std::memcpy(mrope_.as<int32_t>() + a * 3, src + a * 3, (size_t) (b - a) * 12);
     }
+    const mtl::Buffer& mtp_mrope_buf(int kv_idx, int64_t c0, int64_t n) {
+        if (mrope_on() && kv_idx > 0 && (size_t) kv_idx < sets_.size() && sets_[(size_t) kv_idx]->mrope.bytes > 0)
+            return sets_[(size_t) kv_idx]->mrope;
+        mrope_sync(c0, n);
+        return mrope_;
+    }
+    static bool sx_plan_on(int ntok) {
+        static const int env = [] {
+            const char* e = std::getenv("STRATA_METAL_Q4M_PLAN");
+            if (!e) return -1;
+            if (!e[0]) return 1;
+            return std::atoi(e) != 0 ? 1 : 0;
+        }();
+        return env >= 0 ? (env != 0) : (ntok > 1);
+    }
     mtl::Constants qsa_c() const { return mrope_on() ? mtl::Constants().b(24, true) : mtl::Constants(); }
     std::string qsa_k() const { return mrope_on() ? "qsa_prep#mrope" : "qsa_prep"; }
     int m5_layout_ = -1;   // the M5's matmul2d layout (coop_k4), asked once: the M4's tiles differ
@@ -1150,10 +1165,14 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         std::fprintf(stderr, "strata metal: HC read in Q8_0 (STRATA_HC_Q8=0: BF16): %zu matrices, %.0f MB, made in %.0f ms\n",
                      names.size(), tot / 1e6, now_ms() - tq);
     }
-    // ---- STRATA_METAL_DENSE_Q8=1 (opt-in): quantize 2D BF16 dense GEMV projections to Q8_0 once at load
+    // ---- STRATA_METAL_DENSE_Q8=1 (opt-in, resident model only): quantize 2D BF16 dense GEMV projections to Q8_0 once at load
     {
         const char* e = std::getenv("STRATA_METAL_DENSE_Q8");
         dense_q8_ = e && std::string(e) == "1";
+        if (dense_q8_ && stream_) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_DENSE_Q8=1 ignored in SSD-streaming mode\n");
+            dense_q8_ = false;
+        }
     }
     if (dense_q8_) {
         const double tq = now_ms();
@@ -1634,14 +1653,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (!e[0]) return 1;
             return std::atoi(e) != 0 ? 1 : 0;
         }();
-        static const int sx_plan_env = [] {
-            const char* e = std::getenv("STRATA_METAL_Q4M_PLAN");
-            if (!e) return -1;
-            if (!e[0]) return 1;
-            return std::atoi(e) != 0 ? 1 : 0;
-        }();
         const bool sx_tiled = sx_tiled_env == 1;
-        const bool sx_plan = !sx_tiled && (sx_plan_env >= 0 ? (sx_plan_env != 0) : (ntok > 1));
+        const bool sx_plan = !sx_tiled && sx_plan_on(ntok);
         if (sx_plan) {
             mtl::Dispatch gu;
             gu.p = P(lsx_, "q4m_moe_gu_p", {}, "q4m_moe_gu_p");
@@ -2413,11 +2426,16 @@ void Window::kprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
         if (n.rfind("blk.", 0) == 0) n = n.substr(n.find('.', 4) + 1);
         tname[v.offset] = n;
     }
-    std::map<size_t, std::string> q8name;
+    std::map<size_t, std::string> q8name, dq8name;
     for (const auto& [k, v] : q8off_) {
         std::string n = k;
         if (n.rfind("blk.", 0) == 0) n = n.substr(n.find('.', 4) + 1);
         q8name[v] = n;
+    }
+    for (const auto& [k, v] : dq8off_) {
+        std::string n = k;
+        if (n.rfind("blk.", 0) == 0) n = n.substr(n.find('.', 4) + 1);
+        dq8name[v] = n;
     }
     std::map<std::string, std::vector<mtl::Dispatch>> by;
     for (const auto& d : ds) {
@@ -2425,6 +2443,7 @@ void Window::kprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
         if (!d.args.empty() && d.args[0].buf == &W_ && tname.count(d.args[0].off) && c.rfind("moe_", 0) != 0)
             c += " " + tname[d.args[0].off];
         else if (!d.args.empty() && d.args[0].buf == &Q8_) c += " " + (q8name.count(d.args[0].off) ? q8name[d.args[0].off] : std::string("Q8"));
+        else if (!d.args.empty() && d.args[0].buf == &DQ8_) c += " " + (dq8name.count(d.args[0].off) ? dq8name[d.args[0].off] : std::string("DQ8"));
         mtl::Dispatch x = d;
         x.barrier = true;
         by[c].push_back(x);
@@ -2454,8 +2473,9 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     for (const auto& [k, v] : pcache_) pname[&v] = k.substr(0, k.find('#'));
     std::map<uint64_t, const gguf::Tensor*> wt;       // W_ offset -> tensor
     for (const auto& [k, v] : f_.tensors) wt[v.offset] = &v;
-    std::map<size_t, const gguf::Tensor*> qt;         // Q8_ offset -> tensor (the load-time Q8_0 copies)
+    std::map<size_t, const gguf::Tensor*> qt, dqt;    // Q8_ / DQ8_ offset -> tensor (the load-time Q8_0 copies)
     for (const auto& [k, v] : q8off_) { auto it = f_.tensors.find(k); if (it != f_.tensors.end()) qt[v] = &it->second; }
+    for (const auto& [k, v] : dq8off_) { auto it = f_.tensors.find(k); if (it != f_.tensors.end()) dqt[v] = &it->second; }
     auto role = [](const std::string& n) { return n.rfind("blk.", 0) == 0 ? n.substr(n.find('.', 4) + 1) : n; };
     const size_t n = ds.size();
     struct Info { std::string part; double wbytes = 0; };
@@ -2469,6 +2489,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
             if (a >= d.args.size() || !d.args[a].buf) return nullptr;
             if (d.args[a].buf == &W_) { auto it = wt.find(d.args[a].off); return it == wt.end() ? nullptr : it->second; }
             if (d.args[a].buf == &Q8_) { auto it = qt.find(d.args[a].off); return it == qt.end() ? nullptr : it->second; }
+            if (d.args[a].buf == &DQ8_) { auto it = dqt.find(d.args[a].off); return it == dqt.end() ? nullptr : it->second; }
             return nullptr;
         };
         const gguf::Tensor* t0 = wbuf(0);
@@ -2476,7 +2497,8 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
         auto tsize = [&](size_t a) -> double {
             const gguf::Tensor* t = wbuf(a);
             if (!t) return 0;
-            if (d.args[a].buf == &Q8_) return (double) (t->shape[0] / 32 * 34) * (t->shape.size() > 1 ? (double) t->shape[1] : 1.0);
+            if (d.args[a].buf == &Q8_ || d.args[a].buf == &DQ8_)
+                return (double) (t->shape[0] / 32 * 34) * (t->shape.size() > 1 ? (double) t->shape[1] : 1.0);
             return (double) t->bytes;
         };
         if (c.rfind("moe_gu", 0) == 0) part = "experts gate+up";
@@ -2815,9 +2837,18 @@ bool Window::run_slots(const int* rows, int S, const int32_t* tokens, const int6
         activate(0);
         return run_rows(rows, S, tokens, pos, out, err);
     }
+    rows_self_commit_ = true;
+    rows_ng_ = 0;
+    for (int t = 0; t < S; ++t) {
+        if (rows[t] < 0 || rows[t] >= n_slots()) { err = "metal window: a batch row names a slot that does not exist"; return false; }
+        for (int u = 0; u < t; ++u)
+            if (rows[u] == rows[t]) {
+                err = "metal window: multi-row batch slots (--batch-mtp) require batched row kernels (STRATA_METAL_BATCH_ROWS=1 and <= 8 slots)";
+                return false;
+            }
+    }
     bool ok = true;
     for (int t = 0; t < S && ok; ++t) {
-        if (rows[t] < 0 || rows[t] >= n_slots()) { err = "metal window: a batch row names a slot that does not exist"; ok = false; break; }
         activate(rows[t] + 1);
         // a one-token window commits its row in its own step; commit(1) adds the PLE history and the session's token pair,
         // which read buffers the next window rewrites
@@ -3127,7 +3158,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     }
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
     const int MAXC = (int) max_cells_, MB = MAXC / 4 + 2;
-    mR_ = A(4 * MAXT * HC * N); memb_ = A(4 * MAXT * N); men_ = A(4 * MAXT * N); me2_ = A(4 * MAXT * N);
+    mR_ = A(4 * MAXT * HC * N); memb_ = A(4 * 2 * MAXT * N); men_ = A(4 * MAXT * N); me2_ = A(4 * MAXT * N);
     mhn_ = A(4 * MAXT * HC * N); mh2_ = A(4 * HC * MAXT * N); midx_ = A(4 * MAXT * (G_IQR + G_ID)); mbo_ = A(4 * MAXT * N);
     minj_[0] = A(4 * MAXT * HC); minj_[1] = A(4 * MAXT * HC); mqids_ = A(4 * MAXT * G_BUD); mlm_ = A(4 * (size_t) MAXT * n_vocab_);
     auto act = [&](int n) {
@@ -3346,6 +3377,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     }
     QsaArgs qa{(uint32_t) cell0, 0, (uint32_t) max_cells_, (uint32_t) n, eps_};
     {
+        const mtl::Buffer& mrope_b = mtp_mrope_buf(kv_idx, cell0, n);
         mtl::Dispatch d;
         d.p = P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(midx_), mtl::Arg::B(midx_, G_IQR * 4),
@@ -3354,7 +3386,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
                   mtl::Arg::B(mnorm_, NM(L + "self_attn.indexer.k_layernorm.weight")),
                   mtl::Arg::B(cs_), mtl::Arg::B(qcur_), mtl::Arg::B(qidx_), mtl::Arg::B(mkq_[(size_t) kv_idx]), mtl::Arg::B(mvq_[(size_t) kv_idx]),
                   mtl::Arg::B(mksc_[(size_t) kv_idx]), mtl::Arg::B(mvsc_[(size_t) kv_idx]), mtl::Arg::B(mtail_[(size_t) kv_idx]), mtl::Arg::B(mdead_[(size_t) kv_idx]),
-                  mtl::Arg::B(mpooled_[(size_t) kv_idx]), mtl::Arg::V(qa), mtl::Arg::B(mrope_)};
+                  mtl::Arg::B(mpooled_[(size_t) kv_idx]), mtl::Arg::V(qa), mtl::Arg::B(mrope_b)};
         d.grid[0] = G_QPREP; d.grid[1] = n; d.tg[0] = 256;
         push(ds, d);
     }
@@ -3558,7 +3590,8 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
     if (kv_idx < 0 || (size_t) kv_idx >= mkq_.size()) { err = "metal mtp: draft slot out of range"; return false; }
     if (row_off < 0 || row_off + a >= MAXT) { err = "metal mtp: row offset out of range"; return false; }
     (void) Tn;
-    mrope_sync(p, a + max_steps + 1);
+    if (kv_idx <= 0 || (size_t) kv_idx >= sets_.size() || sets_[(size_t) kv_idx]->mrope.bytes == 0)
+        mrope_sync(p, a + max_steps + 1);
     int n = 0;
     int32_t tok = tokens[a];
     if (chain_ && max_steps > 0) {
@@ -4438,14 +4471,16 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     if (n_items <= 0) return true;
     if (n_items > MAXT) { err = "metal mtp: batch size out of range"; return false; }
+    int shared_mrope = 0;
     for (int i = 0; i < n_items; ++i) {
         const auto& it = items[i];
         if (it.kv_idx < 0 || (size_t) it.kv_idx >= mkq_.size()) { err = "metal mtp: draft slot out of range"; return false; }
-        if (it.row_off < 0 || it.row_off + it.a >= MAXT) { err = "metal mtp: row offset out of range"; return false; }
-        mrope_sync(it.pos0, it.a + 2);
+        if (it.a < 0 || it.row_off < 0 || it.row_off + it.a >= MAXT) { err = "metal mtp: row offset out of range"; return false; }
+        if (mrope_on() && (it.kv_idx <= 0 || (size_t) it.kv_idx >= sets_.size() || sets_[(size_t) it.kv_idx]->mrope.bytes == 0))
+            ++shared_mrope;
     }
     static const bool fused_mtp = !(std::getenv("STRATA_METAL_MTP_FUSED") && std::string(std::getenv("STRATA_METAL_MTP_FUSED")) == "0");
-    bool can_fuse = fused_mtp && n_items >= 2 && mtp_sx_;
+    bool can_fuse = fused_mtp && n_items >= 2 && mtp_sx_ && shared_mrope <= 1;
     for (int i = 0; i < n_items && can_fuse; ++i)
         if (items[i].a < 0 || items[i].a > 1 || items[i].out_prob != nullptr) can_fuse = false;
     if (can_fuse) {
@@ -4498,6 +4533,7 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
         int nc = 0;
         for (int i = 0; i < n_items; ++i)
             if (items[i].a > 0) cu_idx[nc++] = i;
+        if (nc + n_items > 2 * MAXT) { err = "metal mtp: batch embedding rows out of range"; return false; }
         if (nc > 0) {
             for (int r = 0; r < nc; ++r) {
                 const auto& it = items[cu_idx[r]];
@@ -4531,6 +4567,7 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
             for (int r = 0; r < nc; ++r) {
                 const auto& it = items[cu_idx[r]];
                 const size_t kvi = (size_t) it.kv_idx;
+                const mtl::Buffer& mrope_b = mtp_mrope_buf(it.kv_idx, it.pos0, 2);
                 QsaArgs qa{(uint32_t) it.pos0, 0, (uint32_t) max_cells_, 1u, eps_};
                 mtl::Dispatch d;
                 d.p = P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
@@ -4541,7 +4578,7 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
                           mtl::Arg::B(mnorm_, NM(L + "self_attn.indexer.k_layernorm.weight")),
                           mtl::Arg::B(cs_), mtl::Arg::B(qcur_), mtl::Arg::B(qidx_), mtl::Arg::B(mkq_[kvi]), mtl::Arg::B(mvq_[kvi]),
                           mtl::Arg::B(mksc_[kvi]), mtl::Arg::B(mvsc_[kvi]), mtl::Arg::B(mtail_[kvi]), mtl::Arg::B(mdead_[kvi]),
-                          mtl::Arg::B(mpooled_[kvi]), mtl::Arg::V(qa), mtl::Arg::B(mrope_)};
+                          mtl::Arg::B(mpooled_[kvi]), mtl::Arg::V(qa), mtl::Arg::B(mrope_b)};
                 d.grid[0] = G_QPREP; d.grid[1] = 1; d.tg[0] = 256;
                 if (r > 0) nb_ = true;
                 push(ds, d);
@@ -4585,6 +4622,7 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
             const auto& it = items[i];
             const size_t kvi = (size_t) it.kv_idx;
             const int64_t cell = it.pos0 + it.a;
+            const mtl::Buffer& mrope_b = mtp_mrope_buf(it.kv_idx, cell, 1);
             ri[4 * i + 1] = (uint32_t) cell;
             QsaArgs qa{(uint32_t) cell, 0, (uint32_t) max_cells_, 1u, eps_};
             mtl::Dispatch d;
@@ -4598,7 +4636,7 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
                       mtl::Arg::B(cs_), mtl::Arg::B(qcur_, (size_t) i * G_QOUT * 4), mtl::Arg::B(qidx_, (size_t) i * G_IH * G_ID * 4),
                       mtl::Arg::B(mkq_[kvi]), mtl::Arg::B(mvq_[kvi]), mtl::Arg::B(mksc_[kvi]), mtl::Arg::B(mvsc_[kvi]),
                       mtl::Arg::B(mtail_[kvi]), mtl::Arg::B(mdead_[kvi]), mtl::Arg::B(mpooled_[kvi]),
-                      mtl::Arg::V(qa), mtl::Arg::B(mrope_)};
+                      mtl::Arg::V(qa), mtl::Arg::B(mrope_b)};
             d.grid[0] = G_QPREP; d.grid[1] = 1; d.tg[0] = 256;
             if (i > 0) nb_ = true;
             push(ds, d);
@@ -4662,28 +4700,52 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
             fw.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(sxr_), mtl::Arg::V(nn)};
             fw.grid[0] = (N / 128 + 3) / 4; fw.grid[1] = (uint32_t) n_items; fw.tg[0] = 128;
             push(ds, fw);
-            mtl::Dispatch gu;
-            gu.p = P(lsx_, "q4m_moe_gu_p", {}, "q4m_moe_gu_p");
-            gu.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(plan_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
-            gu.tg[0] = 128; gu.indirect = &plan_; gu.ind_off = P_IGU * 4;
-            push(ds, gu);
-            nb_ = true;
-            gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, n_items);
-            mtl::Dispatch ac;
-            ac.p = P(lsx_, "q4m_moe_act_p", {}, "q4m_moe_act_p");
-            ac.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(plan_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)};
-            ac.grid[0] = (uint32_t) P_; ac.tg[0] = 32 * (NFF / 128);
-            push(ds, ac);
-            mtl::Dispatch dn;
-            dn.p = P(lsx_, "q4m_moe_dn_p", {}, "q4m_moe_dn_p");
-            dn.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(plan_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)};
-            dn.tg[0] = 128; dn.indirect = &plan_; dn.ind_off = P_IDN * 4;
-            push(ds, dn);
-            mtl::Dispatch cb;
-            cb.p = P(lsx_, "q4m_combine_p", {}, "q4m_combine_p");
-            cb.args = {mtl::Arg::B(ye_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(mbo_), mtl::Arg::V(sa)};
-            cb.grid[0] = (n_items * N + 255) / 256; cb.tg[0] = 256;
-            push(ds, cb);
+            if (sx_plan_on(n_items)) {
+                mtl::Dispatch gu;
+                gu.p = P(lsx_, "q4m_moe_gu_p", {}, "q4m_moe_gu_p");
+                gu.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(plan_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
+                gu.tg[0] = 128; gu.indirect = &plan_; gu.ind_off = P_IGU * 4;
+                push(ds, gu);
+                nb_ = true;
+                gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, n_items);
+                mtl::Dispatch ac;
+                ac.p = P(lsx_, "q4m_moe_act_p", {}, "q4m_moe_act_p");
+                ac.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(plan_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)};
+                ac.grid[0] = (uint32_t) P_; ac.tg[0] = 32 * (NFF / 128);
+                push(ds, ac);
+                mtl::Dispatch dn;
+                dn.p = P(lsx_, "q4m_moe_dn_p", {}, "q4m_moe_dn_p");
+                dn.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(plan_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)};
+                dn.tg[0] = 128; dn.indirect = &plan_; dn.ind_off = P_IDN * 4;
+                push(ds, dn);
+                mtl::Dispatch cb;
+                cb.p = P(lsx_, "q4m_combine_p", {}, "q4m_combine_p");
+                cb.args = {mtl::Arg::B(ye_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(mbo_), mtl::Arg::V(sa)};
+                cb.grid[0] = (n_items * N + 255) / 256; cb.tg[0] = 256;
+                push(ds, cb);
+            } else {
+                gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, n_items);
+                mtl::Dispatch gu;
+                gu.p = P(lsx_, "q4m_moe_gu", {}, "q4m_moe_gu");
+                gu.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
+                gu.grid[0] = (2 * NFF + 3) / 4; gu.grid[1] = (uint32_t) P_; gu.tg[0] = 128;
+                push(ds, gu);
+                mtl::Dispatch ac;
+                ac.p = P(lsx_, "q4m_moe_act", {}, "q4m_moe_act");
+                ac.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)};
+                ac.grid[0] = (uint32_t) P_; ac.tg[0] = 32 * (NFF / 128);
+                push(ds, ac);
+                mtl::Dispatch dn;
+                dn.p = P(lsx_, "q4m_moe_dn", {}, "q4m_moe_dn");
+                dn.args = {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)};
+                dn.grid[0] = (N + 3) / 4; dn.grid[1] = (uint32_t) P_; dn.tg[0] = 128;
+                push(ds, dn);
+                mtl::Dispatch cb;
+                cb.p = P(lsx_, "q4m_combine", {}, "q4m_combine");
+                cb.args = {mtl::Arg::B(ye_), mtl::Arg::B(wts_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(mbo_), mtl::Arg::V(sa)};
+                cb.grid[0] = (n_items * N + 255) / 256; cb.tg[0] = 256;
+                push(ds, cb);
+            }
         }
         gr_read_m(ds, "mtp.hyper_connection_mixer", mR_, mbo_, minj_[1], minj_[0], true, XA_, true, n_items);
         const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
@@ -4708,7 +4770,9 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
         }
         return true;
     }
-    if (!chain_) {
+    int total_erows = 0;
+    for (int i = 0; i < n_items; ++i) total_erows += items[i].a + 1;
+    if (!chain_ || shared_mrope > 1 || total_erows > 2 * MAXT) {
         for (int i = 0; i < n_items; ++i) {
             const auto& it = items[i];
             int n = 0;
@@ -4719,12 +4783,13 @@ bool Window::mtp_draft_batch(const MtpBatchItem* items, int n_items, std::string
     }
     std::vector<mtl::Dispatch> ds;
     nb_ = false;
+    int erow_cur = 0;
     for (int i = 0; i < n_items; ++i) {
         const auto& it = items[i];
-        mrope_sync(it.pos0, it.a + 2);
-        if (it.a > 0) mtp_encode(ds, R_, (size_t) it.row_off * HC * N * 4, it.a, it.tokens, it.pos0, false, it.row_off, i, it.kv_idx);
+        if (it.a > 0) mtp_encode(ds, R_, (size_t) it.row_off * HC * N * 4, it.a, it.tokens, it.pos0, false, erow_cur, i, it.kv_idx);
         const int32_t tok = it.tokens[it.a];
-        mtp_encode(ds, R_, (size_t) (it.row_off + it.a) * HC * N * 4, 1, &tok, it.pos0 + it.a, true, it.row_off + it.a, i, it.kv_idx);
+        mtp_encode(ds, R_, (size_t) (it.row_off + it.a) * HC * N * 4, 1, &tok, it.pos0 + it.a, true, erow_cur + it.a, i, it.kv_idx);
+        erow_cur += it.a + 1;
         mtp_pick(ds, i, false);
     }
     cx_->run_graph(ds);

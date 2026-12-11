@@ -8638,6 +8638,13 @@ int main(int argc, char** argv) {
         if (off != nullptr) {
             std::fprintf(stderr, "strata generate: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
+#if defined(STRATA_GPU_METAL)
+        } else if (o.batch > 8) {
+            std::fprintf(stderr, "strata generate: WARNING: --batch %d: the Metal decode window holds at most 8 batch "
+                                 "slots, so 8 slots\n", o.batch);
+            o.batch = 8;
+        }
+#else
         } else if (o.batch > cap && !batch_mtp) {
             const int n = slots_in_windows(o.batch);
             if (n < o.batch) {
@@ -8646,6 +8653,7 @@ int main(int argc, char** argv) {
                 o.batch = n;
             }
         }
+#endif
     }
     // --batch-groups auto: the pipeline needs one group per GPU stage to keep every card busy (4 x R9700, 8 clients:
     // 90 tok/s in one group, 136 in 2, 166 in 4).  The most groups, at most one per stage, that divide the slots.
@@ -19020,7 +19028,12 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
+#if defined(STRATA_GPU_METAL)
+            (void) batch_mtp_fused;
+            const bool try_fused_mtp = false;
+#else
             const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty();
+#endif
             struct PendingSlotMtp {
                 int b = -1;
                 int first = 0;

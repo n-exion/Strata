@@ -314,6 +314,7 @@ def loop_engine_args(path, build=None, backend=None, *, env: dict | None = None,
 #: a reply gets under 12 tok/s); a person may ask for more, and the start says "replies get slower" (and "experts move to RAM" when the experts and the slots no longer fit the card).
 PARALLEL_CHOICES = (1, 2, 4, 8, 16, 32, 64)
 PARALLEL_MAX = 64
+METAL_PARALLEL_MAX = 8
 PARALLEL_DEFAULT_CAP = 16
 #: THE default number of requests (Q4-CORE's measured rule, A6000, int8 K/V): N0 = clamp(1 + floor((V - W - 0.625) / S(C)), 1, 16) with V = the card's free GiB after the trunk (`parallel_free_gib`), W = the GiB of the
 #: tier's experts, 0.625 = the engine's 640 MiB floor, S(C) = 0.105 + max(0.078, 0.0107 * C) GiB a slot for a planned context of C thousand tokens (mixers' state 108 MiB, K/V 11 MiB a 1K tokens, a 2 MiB chunk a pool
@@ -645,15 +646,16 @@ def parallel_note(build, n, vram_gib=None, ctx=None) -> str | None:
 
 
 def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | None = None, archs=None) -> list[str]:
-    """`["--parallel", N]` for a .strata build's start when the engine takes it (`["--batch", N]` on Metal `strata`), Loop is off and N > 1 (clamped to PARALLEL_MAX); [] otherwise (one request at a time is the engine's default)."""
+    """`["--parallel", N]` for a .strata build's start when the engine takes it (`["--batch", N]` on Metal `strata`, clamped to METAL_PARALLEL_MAX = 8), Loop is off and N > 1 (clamped to PARALLEL_MAX); [] otherwise (one request at a time is the engine's default)."""
     try:
         n = int(n)
     except (TypeError, ValueError):
         return []
     if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs):
         return []
-    flag = "--batch" if uses_metal_converter(build, backend) else STRATA_BUILD_FLAGS["parallel"]
-    return [flag, str(min(n, PARALLEL_MAX))]
+    if uses_metal_converter(build, backend):
+        return ["--batch", str(min(n, METAL_PARALLEL_MAX))]
+    return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
 
 
 def loop_drops_mtp(build, backend=None, loop=None, *, env: dict | None = None, components=None) -> bool:
