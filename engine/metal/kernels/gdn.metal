@@ -75,9 +75,11 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
     const int cb = sg & 3, ib = sg >> 2;
     const int j = 32 * cb + lane, i0 = RPT * ib;
     const float scale = 1.0f / sqrt(float(S));
-    const int row0 = gdn_rows ? int(tg.y) : 0;
+    const int gbase = 40 + 4 * int(tg.y);
+    const int row0 = gdn_rows ? int(rinfo[gbase + 1]) : 0;
+    const int ntok = gdn_rows ? int(rinfo[gbase + 3]) : GDN_NTOK;
     if (gdn_rows) {
-        const ulong sl = rinfo[8 + 4 * row0], par = rinfo[8 + 4 * row0 + 2];
+        const ulong sl = rinfo[gbase], par = rinfo[gbase + 2];
         state += sl * rinfo[5];
         hist_out = hist + (sl * 2 + (1 - par)) * rinfo[6];
         hist += (sl * 2 + par) * rinfo[6];
@@ -96,8 +98,8 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
     float st[RPT];
     for (int r = 0; r < RPT; ++r) st[r] = state[((i0 + r) * hv + h) * S + j];
 
-    const int commit_at = a.commit == 1u ? GDN_NTOK : (a.commit >> 8) ? int(a.commit & 0xFFu) : 0;
-    for (int t = 0; t < GDN_NTOK; ++t) {
+    const int commit_at = a.commit == 1u ? ntok : (a.commit >> 8) ? int(a.commit & 0xFFu) : 0;
+    for (int t = 0; t < ntok; ++t) {
         // conv + SiLU
         const int tr = t + row0;
         float cv = 0.0f;
@@ -174,7 +176,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
                 raw[a.plane] = yv * q2s[jj & 7];
                 raw[2 * a.plane] = yv * p4s[jj & 3];
                 raw[3 * a.plane] = (jj & 1) ? yv * 0.00390625f : yv;
-                if (xh16) put_x16(y, a.plane, t * hv * S + h * S + j, jj, yv);
+                if (xh16) put_x16(y, a.plane, tr * hv * S + h * S + j, jj, yv);
                 ys[j] = yv;
             }
         }

@@ -96,9 +96,22 @@ void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
 void mtp_bind_state(strata::core::QsaState& st);
+int mtp_register_slot(strata::core::QsaState& st, std::string& err);
 bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err);
+bool mtp_draft_slot(int kv_idx, int row_off, int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts,
+                    float* probs, float min_p, int* n_drafts, std::string& err);
+struct MtpBatchItem {
+    int kv_idx = 0;
+    int row_off = 0;
+    const int32_t* tokens = nullptr;
+    int64_t pos0 = 0;
+    int a = 0;
+    int32_t* out_draft = nullptr;
+    float* out_prob = nullptr;
+};
+bool mtp_draft_slots_batch(const MtpBatchItem* items, int n_items, std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -387,10 +400,18 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
 #if defined(STRATA_GPU_METAL)
-    (void) window; (void) shared;
+    (void) window;
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
+    if (shared != nullptr) {
+        metal_slot_ = strata::metal_engine::mtp_register_slot(st_, err);
+        if (metal_slot_ < 0) return false;
+        owns_weights_ = false;
+        owns_draft_head_ = false;
+        return true;
+    }
+    metal_slot_ = 0;
     if (!strata::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
     strata::metal_engine::mtp_bind_state(st_);   // the parked conversation's draft K/V is the window's own buffers
     return true;
@@ -2209,24 +2230,61 @@ void flush_mtp_profile_and_timing() {
 }
 }  // namespace
 
+bool MtpDrafter::draft_from_row(int row_off, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                                float* probs, float min_p, int* n_drafts, DraftResult* result) {
+#if defined(STRATA_GPU_METAL)
+    if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
+    if (!decode_ready(err)) return false;
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
+    const Clock::time_point t0 = Clock::now();
+    int n = 0;
+    if (!strata::metal_engine::mtp_draft_slot(metal_slot_, row_off, T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err))
+        return false;
+    for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+    if (n_drafts) *n_drafts = n;
+    if (result) *result = {n, max_steps};
+    ms_draft += ms_since(t0);
+    ++rounds;
+    return true;
+#else
+    (void) row_off;
+    return draft(T, tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
+#endif
+}
+
+bool MtpDrafter::draft_slots_metal(const MetalBatchSlotDraft* items, int n_items, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    if (n_items <= 0) return true;
+    const Clock::time_point t0 = Clock::now();
+    std::vector<strata::metal_engine::MtpBatchItem> mitems((size_t) n_items);
+    for (int i = 0; i < n_items; ++i) {
+        const auto& it = items[i];
+        if (!it.slot || !it.slot->decode_ready(err)) return false;
+        mitems[(size_t) i] = {it.slot->metal_slot_, it.row_off, it.tokens, it.pos0, it.a, it.out_drafts, it.out_prob};
+    }
+    if (!strata::metal_engine::mtp_draft_slots_batch(mitems.data(), n_items, err)) return false;
+    const double dt = ms_since(t0);
+    for (int i = 0; i < n_items; ++i) {
+        auto* sl = items[i].slot;
+        for (int j = 1; j < sl->max_t_ - 1; ++j) items[i].out_drafts[j] = 0;
+        sl->ms_draft += dt / (double) n_items;
+        ++sl->rounds;
+    }
+    return true;
+#else
+    (void) items; (void) n_items;
+    err = "mtp: draft_slots_metal is only available on Metal";
+    return false;
+#endif
+}
+
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
 #if defined(STRATA_GPU_METAL)
-    {
-        if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
-        const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
-        const Clock::time_point t0 = Clock::now();
-        int n = 0;
-        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err)) return false;
-        for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
-        if (n_drafts) *n_drafts = n;
-        if (result) *result = {n, max_steps};
-        ms_draft += ms_since(t0);
-        ++rounds;
-        return true;
-    }
+    return draft_from_row(0, T, tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
 #endif
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }

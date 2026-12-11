@@ -145,6 +145,20 @@ public:
     /// accepted row) for T-1 drafts at cells p+a+1 ...  `drafts` gets T-1 tokens.
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
+    /// Metal --batch-mtp: draft directly from residual row offset `row_off` in the Metal decode window's R_ buffer.
+    bool draft_from_row(int row_off, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                        float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
+    /// Metal --batch-mtp single-CB multi-slot draft: encode all active slots' MTP catch-up + draft 0 in one GPU command buffer.
+    struct MetalBatchSlotDraft {
+        MtpDrafter* slot = nullptr;
+        int row_off = 0;
+        const int32_t* tokens = nullptr;
+        int64_t pos0 = 0;
+        int a = 0;
+        int32_t* out_drafts = nullptr;
+        float* out_prob = nullptr;
+    };
+    static bool draft_slots_metal(const MetalBatchSlotDraft* items, int n_items, std::string& err);
 
     /// --lookup-max-t: draft() for a window of up to kVerifyLongT rows (T may pass max_t()).  When the last accepted
     /// row is past max_t() rows, rows 0..a-1 are caught up as prefill() does and row a runs as a one-row round, so the
@@ -445,6 +459,7 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+    int metal_slot_ = 0;
 };
 
 }  // namespace strata::core

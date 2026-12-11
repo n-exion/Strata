@@ -8521,14 +8521,6 @@ int main(int argc, char** argv) {
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;
-#if defined(STRATA_GPU_METAL)
-        // #5674: a --batch-mtp window carries a slot's token AND its proposal, two rows of one slot; the Metal window runs one
-        // row per slot (each row advances that slot's running state) and refused such a window, which ended the engine at the
-        // first two requests that arrived together.  Plain batching runs; the drafts are left off until the Metal window can
-        // verify draft rows.
-        if (why == nullptr)
-            why = "the Mac (Metal) engine's batch windows take one row per request, so the slots run without draft rows (#5674)";
-#endif
         // the groups it would run with (the default gives way to it: one group; a number or auto given pipelines;
         // STRATA_PIPED_MTP with one slot per group: the pipelined groups draft)
         if (why == nullptr && !stages.empty() && batch_groups_for(true).groups > 1 && !batch_groups_for(true).mtp_piped)
@@ -14834,12 +14826,14 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on_slot_mtp(mtp.device());
             for (int b = 0; b < o.batch; ++b) {
                 float* r = nullptr;
+#if !defined(STRATA_GPU_METAL)
                 const size_t bytes = (size_t) pm_drafter_rows() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
                 if (cudaMalloc((void**) &r, bytes) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: batch MTP slot %d residual buffer does not fit%s\n",
                                  b, vram_free_note().c_str());
                     return 1;
                 }
+#endif
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
@@ -19034,6 +19028,10 @@ int main(int argc, char** argv) {
             };
             std::vector<PendingSlotMtp> pending_mtp;
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
+#if defined(STRATA_GPU_METAL)
+            std::vector<PendingSlotMtp> metal_pending_mtp;
+            if (batch_mtp && !batch_df2 && !try_fused_mtp) metal_pending_mtp.reserve((size_t) A);
+#endif
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -19138,6 +19136,9 @@ int main(int argc, char** argv) {
                         // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
                         // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
                         // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
+#if defined(STRATA_GPU_METAL)
+                        metal_pending_mtp.push_back({b, first[t], keep[b]});
+#else
                         const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                         if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
@@ -19150,9 +19151,47 @@ int main(int argc, char** argv) {
                             return false;
                         }
                         sl.draft_ready = true;
+#endif
                     }
                 }
             }
+#if defined(STRATA_GPU_METAL)
+            if (!metal_pending_mtp.empty()) {
+                std::fflush(stdout);
+                static const bool mtp_batch_cb = !(std::getenv("STRATA_METAL_MTP_BATCH_CB") &&
+                                                   std::string(std::getenv("STRATA_METAL_MTP_BATCH_CB")) == "0");
+                if (mtp_batch_cb && metal_pending_mtp.size() >= 2) {
+                    std::vector<strata::core::MtpDrafter::MetalBatchSlotDraft> mitems(metal_pending_mtp.size());
+                    for (size_t i = 0; i < metal_pending_mtp.size(); ++i) {
+                        const PendingSlotMtp& pm = metal_pending_mtp[i];
+                        BSlot& sl = bs[(size_t) pm.b];
+                        mitems[i].slot = slot_mtp[(size_t) pm.b].get();
+                        mitems[i].row_off = pm.first;
+                        mitems[i].tokens = outb + pm.first;
+                        mitems[i].pos0 = pos[pm.first];
+                        mitems[i].a = pm.keep - 1;
+                        mitems[i].out_drafts = sl.draft.data();
+                        mitems[i].out_prob = nullptr;
+                    }
+                    if (!strata::core::MtpDrafter::draft_slots_metal(mitems.data(), (int) mitems.size(), err)) {
+                        std::printf("ERR batch MTP metal: %s\n", err.c_str());
+                        return false;
+                    }
+                    for (const PendingSlotMtp& pm : metal_pending_mtp)
+                        bs[(size_t) pm.b].draft_ready = true;
+                } else {
+                    for (const PendingSlotMtp& pm : metal_pending_mtp) {
+                        BSlot& sl = bs[(size_t) pm.b];
+                        if (!slot_mtp[(size_t) pm.b]->draft_from_row(pm.first, 2, outb + pm.first, pos[pm.first], pm.keep - 1,
+                                                                     sl.draft.data(), err)) {
+                            std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                            return false;
+                        }
+                        sl.draft_ready = true;
+                    }
+                }
+            }
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
             for (const int b : df2_launched) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
@@ -19193,6 +19232,13 @@ int main(int argc, char** argv) {
                     } else {
                         for (const PendingSlotMtp& pm : pending_mtp) {
                             BSlot& sl = bs[(size_t) pm.b];
+#if defined(STRATA_GPU_METAL)
+                            if (!slot_mtp[(size_t) pm.b]->draft_from_row(pm.first, 2, outb + pm.first, pos[pm.first], pm.keep - 1,
+                                                                         sl.draft.data(), err)) {
+                                std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                                return false;
+                            }
+#else
                             const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
                             if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
                                                 ver.final_R_all() + (size_t) pm.first * stride,
@@ -19203,6 +19249,7 @@ int main(int argc, char** argv) {
                                 std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
                                 return false;
                             }
+#endif
                             sl.draft_ready = true;
                         }
                     }

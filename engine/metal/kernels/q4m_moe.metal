@@ -379,6 +379,147 @@ kernel void q4m_moe_dn_t(device const uchar* sec4 [[buffer(0)]], device const Sx
     }
 }
 
+// ---- Plan-grouped .strata MoE (uses moe_route's plan_ + indirect dispatch P_IGU/P_IDN, specialized on ne = 1..8) ----
+#define QM_P_MAXE 128
+#define QM_P_GEXP 16
+#define QM_P_GSTART (QM_P_GEXP + QM_P_MAXE)
+#define QM_P_ETOK (QM_P_GSTART + QM_P_MAXE + 4)
+#define QM_P_EW (QM_P_ETOK + QM_P_MAXE)
+#define QM_P_TOKENT (QM_P_EW + QM_P_MAXE)
+
+template <int CODE, int NT>
+inline void sk_row_dot_gn(device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
+    const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
+    constexpr int SBB = sk_sb_bytes(CODE);
+    for (int sb = 0; sb < nsb; ++sb) {
+        device const uchar* blk = rowp + sb * SBB;
+        const float eff = sk_eff(blk, g);
+        float q[8];
+        sk_load8<CODE>(blk + 6, idx0, q);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            device const float4* xp = (device const float4*)(x + (ulong)xi[t] * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            float s = q[0] * xa.x;
+            s += q[1] * xa.y; s += q[2] * xa.z; s += q[3] * xa.w;
+            s += q[4] * xb.x; s += q[5] * xb.y; s += q[6] * xb.z; s += q[7] * xb.w;
+            acc[t] += eff * s;
+        }
+    }
+}
+
+template <int NT>
+inline void sk_dot_gn_code(int code, device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
+    switch (code) {
+        case 1: sk_row_dot_gn<1, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 2: sk_row_dot_gn<2, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 3: sk_row_dot_gn<3, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 4: sk_row_dot_gn<4, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 5: sk_row_dot_gn<5, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 6: sk_row_dot_gn<6, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 7: sk_row_dot_gn<7, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        default: sk_row_dot_gn<8, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+    }
+}
+
+kernel void q4m_moe_gu_p(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* plan [[buffer(2)]],
+                         device const float* xr [[buffer(3)]], device float* gu [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                         uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int rows = 2 * a.n_ff;
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= rows) return;
+    const int gi = int(gid.y);
+    const int e = plan[QM_P_GEXP + gi];
+    const int c = plan[QM_P_GSTART + gi];
+    const int ne = plan[QM_P_GSTART + gi + 1] - c;
+    const uint lane = tid & 31;
+    const SxDesc d = desc[a.layer_base + e];
+    const int nsb = a.n_embd >> 8;
+    device const uchar* rowp = sec4 + d.off + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
+    int xi[8];
+    float acc[8];
+    for (int i = 0; i < ne; ++i) { xi[i] = plan[QM_P_ETOK + c + i]; acc[i] = 0.0f; }
+    switch (ne) {
+        case 1: sk_dot_gn_code<1>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+        case 2: sk_dot_gn_code<2>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+        case 3: sk_dot_gn_code<3>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+        case 4: sk_dot_gn_code<4>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+        case 5: sk_dot_gn_code<5>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+        case 6: sk_dot_gn_code<6>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+        case 7: sk_dot_gn_code<7>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+        default: sk_dot_gn_code<8>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
+    }
+    for (int i = 0; i < ne; ++i) {
+        const float v = simd_sum(acc[i]);
+        if (lane == 0) gu[(ulong)(c + i) * rows + row] = v;
+    }
+}
+
+kernel void q4m_moe_act_p(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* ids [[buffer(2)]],
+                          device const int* plan [[buffer(3)]], device const float* gu [[buffer(4)]], device float* act [[buffer(5)]],
+                          constant SxArgs& a [[buffer(6)]], uint p [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid & 31, b = tid >> 5;
+    const int entry = plan[QM_P_TOKENT + int(p)];
+    device const half* sxd = (device const half*)(sec4 + desc[a.layer_base + ids[p]].off);
+    device const float* g = gu + (ulong)entry * 2 * a.n_ff;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = int(b) * 128 + int(lane) * 4 + i;
+        const float gv = g[e];
+        v[i] = (gv / (1.0f + exp(-gv))) * g[a.n_ff + e] / (a.sxd ? float(sxd[e]) : 1.0f);
+    }
+    q4m_fwht128_simd(v, lane);
+    *(device float4*)(act + (ulong)entry * a.n_ff + b * 128 + lane * 4) = float4(v[0], v[1], v[2], v[3]);
+}
+
+kernel void q4m_moe_dn_p(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* plan [[buffer(2)]],
+                         device const float* act [[buffer(3)]], device float* ye [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                         uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= a.n_embd) return;
+    const int gi = int(gid.y);
+    const int e = plan[QM_P_GEXP + gi];
+    const int c = plan[QM_P_GSTART + gi];
+    const int ne = plan[QM_P_GSTART + gi + 1] - c;
+    const uint lane = tid & 31;
+    const SxDesc d = desc[a.layer_base + e];
+    const int nsb = a.n_ff >> 8;
+    device const uchar* rowp = sec4 + d.off + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
+    int xi[8];
+    float acc[8];
+    for (int i = 0; i < ne; ++i) { xi[i] = c + i; acc[i] = 0.0f; }
+    switch (ne) {
+        case 1: sk_dot_gn_code<1>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+        case 2: sk_dot_gn_code<2>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+        case 3: sk_dot_gn_code<3>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+        case 4: sk_dot_gn_code<4>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+        case 5: sk_dot_gn_code<5>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+        case 6: sk_dot_gn_code<6>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+        case 7: sk_dot_gn_code<7>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+        default: sk_dot_gn_code<8>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
+    }
+    for (int i = 0; i < ne; ++i) {
+        const float v = simd_sum(acc[i]);
+        if (lane == 0) ye[(ulong)(c + i) * a.n_embd + row] = v;
+    }
+}
+
+// bo[t][d] = sum_k w[t][k] * ye[plan[QM_P_TOKENT + t * topk + k]][d] + sigmoid(sg[t]) * ysh[t][d] (bitwise identical to q4m_combine)
+kernel void q4m_combine_p(device const float* ye [[buffer(0)]], device const float* w [[buffer(1)]], device const int* plan [[buffer(2)]],
+                          device const float* ysh [[buffer(3)]], device const float* sg [[buffer(4)]], device float* bo [[buffer(5)]],
+                          constant SxArgs& a [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    const uint t = gid / a.n_embd, d = gid % a.n_embd;
+    if (int(t) >= a.n_tok) return;
+    float s = 0.0f;
+    for (int k = 0; k < a.topk; ++k) {
+        const int e = plan[QM_P_TOKENT + int(t) * a.topk + k];
+        s += w[t * a.topk + k] * ye[(ulong)e * a.n_embd + d];
+    }
+    const float gs = 1.0f / (1.0f + exp(-sg[t]));
+    bo[gid] = fma(gs, ysh[gid], s);
+}
+
 // ---- Apple M1-M4 simdgroup_half8x8 prompt-chunk kernels (Metal 2.3+, standard <metal_simdgroup_matrix>, macOS 13+) ----
 // Tile plan (mm_scan): TM = 16 padded token rows per tile, TN = 32 output cols per threadgroup (4 simdgroups x 8 cols), TK = 32 K-step.
 struct QmSgArgs { int layer_base; int n_embd; int n_ff; int hl; };
