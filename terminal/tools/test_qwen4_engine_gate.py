@@ -143,7 +143,7 @@ class NewEngine(unittest.TestCase):
     def test_gguf_builds_and_the_mac_never_take_the_standalone_flags(self):
         with on_engine(NEW):
             self.assertEqual(q4.parallel_args(4, "UD-Q4_K_XL", "cuda"), [])
-            self.assertEqual(q4.parallel_args(4, "Compact", "metal"), [])
+            self.assertEqual(q4.parallel_args(4, "Compact", "metal"), ["--batch", "4"])
             self.assertEqual(q4.ram_reserve_args("UD-Q4_K_XL", "cuda", 4096), [])
 
     def test_a_table_flag_still_turns_a_feature_on_for_a_development_engine(self):

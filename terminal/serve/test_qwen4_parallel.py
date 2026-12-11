@@ -99,15 +99,18 @@ class Tables(unittest.TestCase):
     def test_offered_only_for_a_strata_build_on_the_standalone_host_when_ready(self):
         with ready(False):
             self.assertFalse(F.parallel_offered("Compact", "cuda"))
+            self.assertTrue(F.parallel_offered("Compact", "metal"))
         with ready(True):
             self.assertTrue(F.parallel_offered("Compact", "cuda"))
             self.assertTrue(F.parallel_offered("Ultra", "hip"))
-            self.assertFalse(F.parallel_offered("Compact", "metal"))
+            self.assertTrue(F.parallel_offered("Compact", "metal"))
             self.assertFalse(F.parallel_offered("UD-Q4_K_XL", "cuda"))
 
     def test_parallel_args(self):
         with ready(False):
             self.assertEqual(F.parallel_args(4, "Compact", "cuda"), [])              # not ready
+            self.assertEqual(F.parallel_args(3, "Ultra", "metal"), ["--batch", "3"])
+            self.assertEqual(F.parallel_args(3, "Ultra", "metal", loop_on=True), [])
         with ready(True):
             self.assertEqual(F.parallel_args(4, "Compact", "cuda"), ["--parallel", "4"])
             self.assertEqual(F.parallel_args(64, "Compact", "cuda"), ["--parallel", "64"])
@@ -194,6 +197,16 @@ class Serve(unittest.TestCase):
         gguf = {**CFG, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "args": ["--native", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf"], "parallel": 4}
         with ready(True), mock.patch("builtins.print"):
             args = server.engine_args(gguf, "C:/engine/shapes/q4_lite/strata.exe", announce=False)
+        self.assertNotIn("--parallel", args)
+
+    def test_metal_strata_tier_passes_batch_slots_when_requested(self):
+        metal_cfg = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-ultra", "backend": "metal", "drafting": "off",
+                     "args": ["--pack", "/m/pack", "--native", "/m/Ultra.gguf", "--native-dense-gguf", "/m/Ultra.gguf", "--ple-gguf", "/m/PLE.gguf", "--spec", "3", "--max-context", "131072"],
+                     "parallel": 3}
+        with mock.patch("builtins.print"):
+            args = server.engine_args(metal_cfg, "/engine/shapes/q4_lite/strata", announce=False)
+        self.assertIn("--batch", args)
+        self.assertEqual(args[args.index("--batch") + 1], "3")
         self.assertNotIn("--parallel", args)
 
 
