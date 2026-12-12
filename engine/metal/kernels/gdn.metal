@@ -29,12 +29,17 @@ static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, floa
 #endif
 
 constant int GDN_NTOK [[function_constant(2)]];
-// GDN_ROWS (function constant 31, with GDN_NTOK = 1): the grid is (h_v, rows) and row y is a DIFFERENT sequence (a batch slot) with its own
-// state and conv history; rinfo as in qsa.metal (header [5] state stride, [6] history stride per slot and parity; row y at [8 + 4 y] =
-// {slot, cell, history parity, 0}).  hist / hist_out are then one buffer (hist), the parities side by side per slot.  The inputs and the
-// output are row y of the window's arrays.  Off: exactly the plain kernel.
+// GDN_ROWS (function constant 31): each grid row holds one slot's contiguous
+// tokens. rinfo[40 + 4*y] starts {slot, first row, history parity, count}.
+// GDN_NTOK = 1 reads count at run time, 2 specializes all slots to pairs.
+// State and history strides are in rinfo[5] and [6]. History is ping-ponged.
 constant bool GDN_ROWS_C [[function_constant(31)]];
 constant bool gdn_rows = is_function_constant_defined(GDN_ROWS_C) && GDN_ROWS_C;
+
+// A fold replays an accepted prefix to update the recurrent state and history.
+// Its output is discarded, so the query dot, normalization and gate can be omitted.
+constant bool GDN_FOLD_C [[function_constant(32)]];
+constant bool gdn_fold = is_function_constant_defined(GDN_FOLD_C) && GDN_FOLD_C;
 
 struct GdnArgs {
     uint h_k;        // 16
@@ -77,7 +82,9 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
     const float scale = 1.0f / sqrt(float(S));
     const int gbase = 40 + 4 * int(tg.y);
     const int row0 = gdn_rows ? int(rinfo[gbase + 1]) : 0;
-    const int ntok = gdn_rows ? int(rinfo[gbase + 3]) : GDN_NTOK;
+    // For paired MTP verification every slot holds exactly two rows. Committing
+    // the accepted prefixes still uses the variable count in rinfo.
+    const int ntok = gdn_rows && GDN_NTOK != 2 ? int(rinfo[gbase + 3]) : GDN_NTOK;
     if (gdn_rows) {
         const ulong sl = rinfo[gbase], par = rinfo[gbase + 2];
         state += sl * rinfo[5];
@@ -126,14 +133,14 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
             gb[1] = 1.0f / (1.0f + exp(-beta[tr * hv + h]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 256) {
+        if (tid < 256 && (!gdn_fold || tid >= 128)) {
             const int base = tid < 128 ? 0 : 4;
             const float tot = (part[base] + part[base + 1]) + (part[base + 2] + part[base + 3]);
             const float rs = rsqrt(tot / float(S) + a.eps / float(S));
             const float nv = (rs * cv) * scale;
             if (tid < 128) qs[tid] = nv;
             else ks[tid - 128] = nv;
-        } else if (tid < 384) {
+        } else if (tid >= 256 && tid < 384) {
             vs[tid - 256] = cv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -149,35 +156,37 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         float o = 0.0f;
         for (int r = 0; r < RPT; ++r) {
             st[r] = fma(g, st[r], ks[i0 + r] * delta);
-            o = fma(st[r], qs[i0 + r], o);
+            if (!gdn_fold) o = fma(st[r], qs[i0 + r], o);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        red[ib][j] = o;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // the readout and the output norm: column j's o (every i-block thread of the column holds the same value)
-        o = 0.0f;
-        for (int k = 0; k < IB; ++k) o += red[k][j];
-        o = o * scale;
-        const float osq = ib == 0 ? simd_sum(o * o) : 0.0f;
-        if (ib == 0 && lane == 0) part[cb] = osq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ib == 0) {
-            const float tot = (part[0] + part[1]) + (part[2] + part[3]);
-            const float rs = rsqrt(tot / float(S) + a.eps);
-            const float zz = z[tr * hv * S + h * S + j];
-            const float yv = ((rs * o) * gamma[j]) * (1.0f / (1.0f + exp(-zz)));
-            y[tr * hv * S + h * S + j] = yv;
-            if (a.plane) {
-                const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
-                                      0.00006103515625f};
-                const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
-                device float* raw = y + tr * hv * S + h * S + j;
-                const int jj = j & 15;
-                raw[a.plane] = yv * q2s[jj & 7];
-                raw[2 * a.plane] = yv * p4s[jj & 3];
-                raw[3 * a.plane] = (jj & 1) ? yv * 0.00390625f : yv;
-                if (xh16) put_x16(y, a.plane, tr * hv * S + h * S + j, jj, yv);
-                ys[j] = yv;
+        if (!gdn_fold) {
+            red[ib][j] = o;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // the readout and the output norm: column j's o (every i-block thread of the column holds the same value)
+            o = 0.0f;
+            for (int k = 0; k < IB; ++k) o += red[k][j];
+            o = o * scale;
+            const float osq = ib == 0 ? simd_sum(o * o) : 0.0f;
+            if (ib == 0 && lane == 0) part[cb] = osq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (ib == 0) {
+                const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+                const float rs = rsqrt(tot / float(S) + a.eps);
+                const float zz = z[tr * hv * S + h * S + j];
+                const float yv = ((rs * o) * gamma[j]) * (1.0f / (1.0f + exp(-zz)));
+                y[tr * hv * S + h * S + j] = yv;
+                if (a.plane) {
+                    const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
+                                          0.00006103515625f};
+                    const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+                    device float* raw = y + tr * hv * S + h * S + j;
+                    const int jj = j & 15;
+                    raw[a.plane] = yv * q2s[jj & 7];
+                    raw[2 * a.plane] = yv * p4s[jj & 3];
+                    raw[3 * a.plane] = (jj & 1) ? yv * 0.00390625f : yv;
+                    if (xh16) put_x16(y, a.plane, tr * hv * S + h * S + j, jj, yv);
+                    ys[j] = yv;
+                }
             }
         }
         if (t + 1 == commit_at) {
@@ -190,6 +199,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
             if (ch >= 0 && (tid >= 256 || h < int(a.h_k)))
                 for (int k = 0; k < 3; ++k) hist_out[ch * 3 + k] = hst[k];
         }
+        if (gdn_fold) continue;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (a.plane && ib == 0 && (j & 15) == 0) {
             float s0 = 0.0f, s1 = 0.0f;
@@ -201,3 +211,120 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
 
 template [[host_name("gdn_step")]] kernel decltype(gdn_step_t<4>) gdn_step_t<4>;
 template [[host_name("gdn_step8")]] kernel decltype(gdn_step_t<8>) gdn_step_t<8>;
+
+// For verify only. Each independent convolution reads up to three earlier
+// input rows from this slot, then the history that predates the window.
+kernel void gdn_pair_prep(device const float* hist [[buffer(0)]], device const float* qkv [[buffer(1)]],
+                     device const float* conv_w [[buffer(2)]], device float* inputs [[buffer(3)]],
+                     constant GdnArgs& a [[buffer(4)]], device const uint* ri [[buffer(5)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    device const uint* group = ri + 40 + 4 * (tg.y / 2);
+    const int first = int(group[1]);
+    hist += (2 * group[0] + group[2]) * ri[6];
+    const int t = int(tg.y), c = int(tg.x) * 128 + int(tid), n = int(a.channels);
+    float s = 0.0f;
+    for (int r = 0; r < 4; ++r) {
+        int i = t + r - 3;
+        float v = i < first ? hist[c * 3 + i + 3 - first] : qkv[i * n + c];
+        s = fma(v, conv_w[c * 4 + r], s);
+    }
+    s = s + 0.0f;
+    float v = s / (1.0f + exp(-s));
+    threadgroup float part[4];
+    if (tg.x < 2 * a.h_k) {
+        float ss = simd_sum(v * v);
+        if ((tid & 31) == 0) part[tid >> 5] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+        v = (rsqrt(tot / 128.0f + a.eps / 128.0f) * v) * (1.0f / sqrt(128.0f));
+    }
+    inputs[t * n + c] = v;
+}
+
+// One SIMD group per 32 state rows, four groups per 32 output columns.
+// Each lane broadcasts one key and query to its group. Preserve the
+// original 32 FMAs and four-part reduction in both dot products.
+kernel void gdn_pair_strip(device const float* state [[buffer(0)]], device const float* inputs [[buffer(1)]],
+                     device const float* alpha [[buffer(2)]], device const float* beta [[buffer(3)]],
+                     device const float* dt [[buffer(4)]], device const float* ssm_a [[buffer(5)]],
+                     device float* raw [[buffer(6)]], constant GdnArgs& a [[buffer(7)]],
+                     device const uint* ri [[buffer(8)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = 32;
+    const int h = int(tg.x) / (128 / W), hv = int(a.h_v), hk = int(a.h_k);
+    const int ib = tid / W, col = tid % W, j = W * (int(tg.x) % (128 / W)) + col;
+    device const uint* group = ri + 40 + 4 * tg.y;
+    const int first = int(group[1]);
+    state += group[0] * ri[5];
+    // Keep the two tokens separate so the next dot can start before
+    // the output reduction. Both readouts share the last barrier.
+    threadgroup float red[2][4][W], tmp[2][4][W];
+    float st[32];
+    for (int r = 0; r < 32; ++r) st[r] = state[((32 * ib + r) * hv + h) * 128 + j];
+    for (int i = 0; i < 2; ++i) {
+        const int t = first + i;
+        const float v = alpha[t * hv + h] + dt[h];
+        const float e = exp(v), u = 1.0f + e;
+        const float sp = v > 20.0f ? v : (u == 1.0f ? e : log(u) * e / (u - 1.0f));
+        const float g = exp(sp * ssm_a[h]);
+        const float be = 1.0f / (1.0f + exp(-beta[t * hv + h]));
+        device const float* row = inputs + t * a.channels;
+        device const float* q = row + 128 * (h % hk) + 32 * ib;
+        device const float* k = q + hk * 128;
+        const float val = row[(2 * hk + h) * 128 + j];
+        const float kl = k[col], ql = q[col];
+        float kv = 0.0f;
+        for (int r = 0; r < 32; ++r) kv = fma(st[r], simd_broadcast(kl, ushort(r)), kv);
+        red[i][ib][col] = kv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kv = 0.0f;
+        for (int b = 0; b < 4; ++b) kv += red[i][b][col];
+        const float delta = (val - g * kv) * be;
+        float o = 0.0f;
+        for (int r = 0; r < 32; ++r) {
+            st[r] = fma(g, st[r], simd_broadcast(kl, ushort(r)) * delta);
+            o = fma(st[r], simd_broadcast(ql, ushort(r)), o);
+        }
+        tmp[i][ib][col] = o;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ib == 0) {
+        for (int i = 0; i < 2; ++i) {
+            const int t = first + i;
+            float o = 0.0f;
+            for (int b = 0; b < 4; ++b) o += tmp[i][b][col];
+            raw[(t * hv + h) * 128 + j] = o * (1.0f / sqrt(128.0f));
+        }
+    }
+}
+
+kernel void gdn_pair_norm(device const float* raw [[buffer(0)]], device const float* z [[buffer(1)]],
+                     device const float* gamma [[buffer(2)]], device float* y [[buffer(3)]],
+                     constant GdnArgs& a [[buffer(4)]],
+                     uint tg [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]]) {
+    threadgroup float part[4], ys[128];
+    const uint idx = tg * 128 + j;
+    const float o = raw[idx];
+    const float osq = simd_sum(o * o);
+    if ((j & 31) == 0) part[j >> 5] = osq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+    const float rs = rsqrt(tot / 128.0f + a.eps);
+    const float yv = ((rs * o) * gamma[j]) * (1.0f / (1.0f + exp(-z[idx])));
+    y[idx] = yv;
+    if (a.plane) {
+        const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f, 0.00006103515625f};
+        const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+        y[a.plane + idx] = yv * q2s[j & 7];
+        y[2 * a.plane + idx] = yv * p4s[j & 3];
+        y[3 * a.plane + idx] = (j & 1) ? yv * 0.00390625f : yv;
+        if (xh16) put_x16(y, a.plane, idx, j & 15, yv);
+        ys[j] = yv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((j & 15) == 0) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += ys[j + k]; s1 += ys[j + k + 1]; }
+            y[4 * a.plane + idx / 16] = s0 + s1;
+        }
+    }
+}

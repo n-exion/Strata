@@ -126,6 +126,7 @@ kernel void mm_clear(device int* srt_tok [[buffer(0)]], constant uint& n [[buffe
 // Saturating keeps a wrong-but-finite value, which cannot poison anything.
 static inline half hsat(float v) { return half(clamp(v, -65504.0f, 65504.0f)); }
 
+#ifndef STRATA_MM_PLAN_ONLY
 // ---- the GEMMs -----------------------------------------------------------------------------------------------------
 // weights of one expert: gate at W + gate_off + e * gu_stride (+ up_off for up), down at W + down_off + e * d_stride
 struct MmArgs {
@@ -248,6 +249,8 @@ kernel void mm_down(device const uchar* W [[buffer(0)]], device const float* H [
     acc.store(tY.slice(d0, row0));
 }
 
+#endif  // STRATA_MM_PLAN_ONLY
+
 // grid (T * n_embd / 256), 256 threads
 kernel void mm_combine(device const float* YE [[buffer(0)]], device const int* pos [[buffer(1)]],
                        device const float* srt_w [[buffer(2)]], device float* y [[buffer(3)]],
@@ -268,6 +271,7 @@ kernel void mm_combine(device const float* YE [[buffer(0)]], device const int* p
     y[gid] = s;
 }
 
+#ifndef STRATA_MM_PLAN_ONLY
 #define MMGU_(F, M, N, K, S) template [[host_name("mm_gu_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu<F, M, N, K, S>) mm_gu<F, M, N, K, S>;
 #define MMDN_(F, M, N, K, S) template [[host_name("mm_down_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down<F, M, N, K, S>) mm_down<F, M, N, K, S>;
 #define MMGU(F, M, N, K, S) MMGU_(F, M, N, K, S)
@@ -1401,6 +1405,8 @@ kernel void mm_gu5(device const uchar* W [[buffer(0)]], device const half* XS [[
 MMGU5(T_IQ3_S, 32, 2) MMGU5(T_IQ3_S, 32, 1) MMGU5(T_IQ3_S, 16, 4) MMGU5(T_IQ3_XXS, 32, 2) MMGU5(T_IQ3_XXS, 32, 1)
 MMGU5(T_IQ3_XXS, 16, 4) MMGU5(T_IQ2_S, 32, 2) MMGU5(T_IQ2_S, 32, 1) MMGU5(T_IQ2_S, 16, 4)
 
+#endif  // STRATA_MM_PLAN_ONLY
+
 // ---- v6: ragged tiles.  A tile of the plan is a GROUP of up to MS consecutive 16-row subtiles of ONE expert (the expert's
 // run is still padded only to 16 rows): the weights of a TN x TK block are decoded ONCE per k step and multiplied with every
 // subtile of the group, so the decode (which bounds mm_gu3 / mm_down3: 59% of the Q4_K gate/up time with the decode
@@ -1457,6 +1463,7 @@ kernel void mm_scan6(device const uint* bcnt [[buffer(0)]], device uint* boff [[
     }
 }
 
+#ifndef STRATA_MM_PLAN_ONLY
 template <int F, int MS, int TN, int TK, int SG>
 kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                    device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
@@ -1619,3 +1626,4 @@ MM6_DN1(T_Q5_0) MM6_DN1(T_IQ4_NL) MM6_DN1(T_Q2_0) MM6_DN1(T_IQ3_XXS) MM6_DN1(T_N
 #ifdef STRATA_KQ_DOWN
 MM6_DN1(T_Q2_K) MM6_DN1(T_Q4_K) MM6_DN1(T_Q5_K) MM6_DN1(T_Q6_K) MM6_DN1(T_Q3_K) MM6_DN1(T_IQ4_XS) MM6_DN1(T_IQ3_S)
 #endif
+#endif  // STRATA_MM_PLAN_ONLY

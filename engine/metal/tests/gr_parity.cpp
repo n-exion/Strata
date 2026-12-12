@@ -3,9 +3,11 @@
 //
 //   gr_parity [--ntok N]             parity for N = 1, 3, 8 (or N), with and without the folded write
 //   gr_parity --bench [--ntok N]     per-kernel GPU time, 8 weight sets rotated (no cache reuse across calls)
+//   GR_Q8=1 gr_parity                also checks packed Q8_0 bitwise on Qwen4 Lite geometry
 #include "mtl_rt.h"
 #include "ref_quant.h"
 #include "engine/geo.h"
+#include "engine/hc_pack.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +77,17 @@ int main(int argc, char** argv) {
     int grd_sg = 8, grd_ks = 8;
     std::sscanf(grd.c_str(), "%d_%d", &grd_sg, &grd_ks);
     const int grd_rs = grd_sg / grd_ks;
+    const bool check_pack = !bench && q8 && !injf && grd == "8_8" && N == 2048 && HC == 4 && LR == 256;
+    mtl::Buffer packed;
+    if (check_pack) {
+        packed = cx.alloc(set_bytes);
+        std::memcpy(packed.ptr, W.ptr, set_bytes);
+        auto* p = packed.as<uint8_t>();
+        strata_metal::hc_pack_q8(p, LR * NIN, false);
+        strata_metal::hc_pack_q8(p + wd_bytes, HC * NIN, false);
+        strata_metal::hc_pack_q8(p + wd_bytes + wi_bytes, NIN * LR, true);
+        if (ntoks.size() > 1) ntoks = {1, 2, 3, 4, 5, 6, 7, 8};
+    }
     mtl::Buffer R = cx.alloc(4 * MAXT * NIN), R0 = cx.alloc(4 * MAXT * NIN), bo = cx.alloc(4 * MAXT * N),
                 inj = cx.alloc(4 * MAXT * HC), xn = cx.alloc(4 * MAXT * NIN), lo = cx.alloc(4 * MAXT * LR),
                 injo = cx.alloc(4 * MAXT * HC), xp = cx.alloc(4 * (4 * MAXT * N + MAXT * N / 16)),
@@ -126,6 +139,29 @@ int main(int argc, char** argv) {
                 std::vector<mtl::Dispatch> ds;
                 enc(0, ds, 7);
                 cx.run(ds);
+                if (check_pack) {
+                    auto down = cx.pipeline(lib, "gr_down_packed_q8", mtl::Constants().i(1, nt));
+                    auto up = cx.pipeline(lib, "gr_up_packed_q8", mtl::Constants().i(1, nt));
+                    auto dp = ds[1], upx = ds[2];
+                    dp.p = &down;
+                    dp.args[0] = mtl::Arg::B(packed);
+                    dp.args[1] = mtl::Arg::B(packed, wd_bytes);
+                    upx.p = &up;
+                    upx.args[0] = mtl::Arg::B(packed, wd_bytes + wi_bytes);
+                    upx.args[3] = mtl::Arg::B(xr);
+                    std::vector<float> low(lo.as<float>(), lo.as<float>() + nt * LR);
+                    std::vector<float> inj_ref(injo.as<float>(), injo.as<float>() + nt * HC);
+                    std::memset(lo.ptr, 0xff, lo.bytes);
+                    std::memset(injo.ptr, 0xff, injo.bytes);
+                    std::memset(xr.ptr, 0xff, xr.bytes);
+                    cx.run({dp, upx});
+                    if (std::memcmp(low.data(), lo.ptr, low.size() * sizeof(float)) ||
+                        std::memcmp(inj_ref.data(), injo.ptr, inj_ref.size() * sizeof(float)) ||
+                        std::memcmp(xp.ptr, xr.ptr, sizeof(float) * nt * (4 * N + N / 16))) {
+                        std::fprintf(stderr, "packed HC mismatch, ntok %d apply %d\n", nt, apply);
+                        ++fails;
+                    }
+                }
                 // reference
                 const uint8_t* b = W.as<uint8_t>();
                 std::vector<float> wd((size_t)LR * NIN), wi((size_t)HC * NIN), wu((size_t)NIN * LR);

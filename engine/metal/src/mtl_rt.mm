@@ -262,6 +262,7 @@ Buffer Context::alloc_untracked(size_t bytes) {
     r.bytes = bytes;
     return r;
 }
+uint64_t Context::current_allocated() const { return [impl_->dev currentAllocatedSize]; }
 uint64_t Context::recommended_working_set() const { return [impl_->dev recommendedMaxWorkingSetSize]; }
 uint64_t Context::max_buffer_length() const { return [impl_->dev maxBufferLength]; }
 
@@ -428,17 +429,23 @@ void require_fit(const Pipeline& p, uint32_t threads, const char* where) {
 }
 
 Buffer Context::alloc(size_t bytes) {
+    Buffer r = try_alloc_output(bytes);
+    if (!r.handle) {
+        std::fprintf(stderr, "mtl: alloc %zu failed\n", bytes);
+        std::exit(4);
+    }
+    std::memset(r.ptr, 0, bytes);
+    return r;
+}
+
+Buffer Context::try_alloc_output(size_t bytes) {
     // Metal returns the new buffer with one more reference parked in the calling thread's autorelease pool.  The engine's host
     // threads have no pool (only Context::run opens one), so without the pool below that reference is never given back: every
     // buffer made here would live for the rest of the process, free() or not.
     Buffer r;
     @autoreleasepool {
         id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!b) {
-            std::fprintf(stderr, "mtl: alloc %zu failed\n", bytes);
-            std::exit(4);
-        }
-        std::memset([b contents], 0, bytes);
+        if (!b) return {};
         impl_->track(b);
         r.handle = (__bridge_retained void*)b;
         r.ptr = [b contents];
@@ -642,7 +649,7 @@ double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
     }
 }
 
-double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
+double Context::run_graph(const std::vector<Dispatch>& ds, size_t count, size_t submit_after) {
     seg_tm_.n_dis_plain += ds.size();
     // The wait spins on the buffer's status for up to 20 ms before it blocks: waitUntilCompleted's thread wake costs ~0.5 ms
     // a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
@@ -652,8 +659,15 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         const size_t nd = std::min(count, ds.size());
+        id<MTLCommandBuffer> early = nil;
         for (size_t i = 0; i < nd; ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (submit_after && i >= submit_after && !early && ds[i].barrier) {
+                [enc endEncoding];
+                early = cb;
+                [early commit];
+                cb = [impl_->q commandBufferWithUnretainedReferences];
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            } else if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode(enc, ds[i]);
         }
         [enc endEncoding];
@@ -668,6 +682,15 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
+        }
+        if (early) {
+            if (early.status < MTLCommandBufferStatusCompleted) [early waitUntilCompleted];
+            if (early.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: first command buffer failed: %s\n", [[early.error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
+            // Count only execution on the GPU, excluding the gap between submissions.
+            return (early.GPUEndTime - early.GPUStartTime) + (cb.GPUEndTime - cb.GPUStartTime);
         }
         return cb.GPUEndTime - cb.GPUStartTime;
     }

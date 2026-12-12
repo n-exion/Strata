@@ -42975,6 +42975,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HC_PACK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1199,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:301"
+   ],
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Pack compatible Q8 hyper-connection weights for resident Qwen4 Ultra on M5 Max. Set to 1 to enable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_HY4_FLASH_KERNELS",
    "backends": [
     "metal"
@@ -44128,14 +44158,20 @@
    ],
    "reads": [
     {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23583,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3700,
+     "line": 3932,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 805,
+     "line": 965,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44160,6 +44196,36 @@
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:75), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_DENSE_MB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_chain.inc",
+     "line": 478,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:302"
+   ],
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Limit the resident Qwen4 Ultra prompt projection cache on M5 Max to 0 through 4096 MiB. Zero disables caching.",
    "retire_after": "",
    "retired_in": ""
   },

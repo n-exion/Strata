@@ -387,38 +387,122 @@ kernel void q4m_moe_dn_t(device const uchar* sec4 [[buffer(0)]], device const Sx
 #define QM_P_EW (QM_P_ETOK + QM_P_MAXE)
 #define QM_P_TOKENT (QM_P_EW + QM_P_MAXE)
 
-template <int CODE, int NT>
+constant bool QM_VECTOR_C [[function_constant(41)]];
+constant bool qm_vector = is_function_constant_defined(QM_VECTOR_C) && QM_VECTOR_C;
+
+// The 5- and 6-bit formats store the low nibbles and high bits separately.
+// Reassemble each integer before the float conversion. The payload only has
+// two-byte alignment, so read the low word as two ushorts.
+template <int CODE>
+inline void qm_load8(device const uchar* pl, int idx0, thread float* q) {
+    if (qm_vector && (CODE == 4 || CODE == 5 || CODE == 6)) {
+        // Four weights per ushort. All centred values are half-integers
+        // in [-31.5, 31.5], exactly representable in half. Convert back
+        // before applying the scale or multiplying by the activation.
+        device const ushort* p = (device const ushort*)(pl + (idx0 >> 1));
+        const ushort hi = CODE == 4 ? 0 : CODE == 5 ? ushort(pl[128 + (idx0 >> 3)]) : *(device const ushort*)(pl + 128 + (idx0 >> 2));
+        constexpr half center = CODE == 6 ? 31.5h : CODE == 5 ? 15.5h : 7.5h;
+        for (int i = 0; i < 2; ++i) {
+            const ushort4 low = (ushort4(p[i]) >> ushort4(0, 4, 8, 12)) & ushort(15);
+            const ushort4 shifts = ushort4(0, 1, 2, 3) * ushort(CODE - 4);
+            const ushort4 high = (ushort4(hi >> (4 * i * (CODE - 4))) >> shifts) & ushort(CODE == 6 ? 3 : 1);
+            const float4 v = float4(half4(low | (high << 4)) - center);
+            for (int j = 0; j < 4; ++j) q[4 * i + j] = v[j];
+        }
+        return;
+    }
+    if (CODE == 5 || CODE == 6) {
+        device const ushort* p = (device const ushort*)(pl + (idx0 >> 1));
+        const uint hi = CODE == 5 ? uint(pl[128 + (idx0 >> 3)]) : uint(*(device const ushort*)(pl + 128 + (idx0 >> 2)));
+        const uint lo = uint(p[0]) | (uint(p[1]) << 16);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint h = (hi >> ((CODE - 4) * j)) & (CODE == 5 ? 1u : 3u);
+            q[j] = float(((lo >> (4 * j)) & 15u) | (h << 4)) - (CODE == 5 ? 15.5f : 31.5f);
+        }
+    } else {
+        sk_load8<CODE>(pl, idx0, q);
+    }
+}
+
+template <int CODE, int NT, int NR>
 inline void sk_row_dot_gn(device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
     const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
     constexpr int SBB = sk_sb_bytes(CODE);
     for (int sb = 0; sb < nsb; ++sb) {
-        device const uchar* blk = rowp + sb * SBB;
-        const float eff = sk_eff(blk, g);
-        float q[8];
-        sk_load8<CODE>(blk + 6, idx0, q);
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            device const float4* xp = (device const float4*)(x + (ulong)xi[t] * K + sb * 256 + idx0);
-            const float4 xa = xp[0], xb = xp[1];
-            float s = q[0] * xa.x;
-            s += q[1] * xa.y; s += q[2] * xa.z; s += q[3] * xa.w;
-            s += q[4] * xb.x; s += q[5] * xb.y; s += q[6] * xb.z; s += q[7] * xb.w;
-            acc[t] += eff * s;
+        for (int r = 0; r < NR; ++r) {
+            device const uchar* blk = rowp + (r * nsb + sb) * SBB;
+            const float eff = sk_eff(blk, g);
+            float q[8];
+            qm_load8<CODE>(blk + 6, idx0, q);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                device const float4* xp = (device const float4*)(x + (ulong)xi[t] * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                float s = q[0] * xa.x;
+                s += q[1] * xa.y; s += q[2] * xa.z; s += q[3] * xa.w;
+                s += q[4] * xb.x; s += q[5] * xb.y; s += q[6] * xb.z; s += q[7] * xb.w;
+                acc[r * NT + t] += eff * s;
+            }
         }
     }
 }
 
-template <int NT>
+template <int NT, int NR>
 inline void sk_dot_gn_code(int code, device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
     switch (code) {
-        case 1: sk_row_dot_gn<1, NT>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 2: sk_row_dot_gn<2, NT>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 3: sk_row_dot_gn<3, NT>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 4: sk_row_dot_gn<4, NT>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 5: sk_row_dot_gn<5, NT>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 6: sk_row_dot_gn<6, NT>(rowp, nsb, x, K, xi, lane, acc); break;
-        case 7: sk_row_dot_gn<7, NT>(rowp, nsb, x, K, xi, lane, acc); break;
-        default: sk_row_dot_gn<8, NT>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 1: sk_row_dot_gn<1, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 2: sk_row_dot_gn<2, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 3: sk_row_dot_gn<3, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 4: sk_row_dot_gn<4, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 5: sk_row_dot_gn<5, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 6: sk_row_dot_gn<6, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 7: sk_row_dot_gn<7, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+        default: sk_row_dot_gn<8, NT, NR>(rowp, nsb, x, K, xi, lane, acc); break;
+    }
+}
+
+// Keep the gather, accumulators and stores at the same static width as the dot.
+// Down inputs are already contiguous in plan order, so they need no token lookup.
+template <int NT, bool DOWN, int NR>
+inline void qm_plan_row(int code, device const uchar* rowp, int nsb, device const float* x, int K,
+                        device const int* plan, int c, uint lane, device float* out, int rows) {
+    int xi[NT];
+    float acc[NR * NT] = {};
+#pragma unroll
+    for (int i = 0; i < NT; ++i) xi[i] = DOWN ? c + i : plan[QM_P_ETOK + c + i];
+    sk_dot_gn_code<NT, NR>(code, rowp, nsb, x, K, xi, lane, acc);
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const float v = simd_sum(acc[r * NT + i]);
+            if (lane == 0) out[i * rows + r] = v;
+        }
+    }
+}
+
+// An expert occurs at most once per token. The short pipeline can discard
+// all wider cases, reducing the register requirement of the common MTP window.
+constant int QM_MAX_GROUP [[function_constant(40)]];
+constant int qm_max_group = is_function_constant_defined(QM_MAX_GROUP) ? QM_MAX_GROUP : 8;
+
+template <bool DOWN, int NR = 1>
+inline void qm_plan_group(int ne, int code, device const uchar* rowp, int nsb, device const float* x, int K,
+                          device const int* plan, int c, uint lane, device float* out, int rows) {
+    switch (ne) {
+        case 1: qm_plan_row<1, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); return;
+        case 2: qm_plan_row<2, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); return;
+        case 3: qm_plan_row<3, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); return;
+    }
+    if (qm_max_group <= 3) return;
+    switch (ne) {
+        case 4: qm_plan_row<4, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); break;
+        case 5: qm_plan_row<5, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); break;
+        case 6: qm_plan_row<6, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); break;
+        case 7: if (qm_max_group >= 7) qm_plan_row<7, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); break;
+        case 8: if (qm_max_group >= 8) qm_plan_row<8, DOWN, NR>(code, rowp, nsb, x, K, plan, c, lane, out, rows); break;
     }
 }
 
@@ -436,23 +520,7 @@ kernel void q4m_moe_gu_p(device const uchar* sec4 [[buffer(0)]], device const Sx
     const SxDesc d = desc[a.layer_base + e];
     const int nsb = a.n_embd >> 8;
     device const uchar* rowp = sec4 + d.off + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
-    int xi[8];
-    float acc[8];
-    for (int i = 0; i < ne; ++i) { xi[i] = plan[QM_P_ETOK + c + i]; acc[i] = 0.0f; }
-    switch (ne) {
-        case 1: sk_dot_gn_code<1>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-        case 2: sk_dot_gn_code<2>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-        case 3: sk_dot_gn_code<3>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-        case 4: sk_dot_gn_code<4>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-        case 5: sk_dot_gn_code<5>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-        case 6: sk_dot_gn_code<6>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-        case 7: sk_dot_gn_code<7>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-        default: sk_dot_gn_code<8>(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc); break;
-    }
-    for (int i = 0; i < ne; ++i) {
-        const float v = simd_sum(acc[i]);
-        if (lane == 0) gu[(ulong)(c + i) * rows + row] = v;
-    }
+    qm_plan_group<false>(ne, d.gu_code, rowp, nsb, xr, a.n_embd, plan, c, lane, gu + c * rows + row, rows);
 }
 
 kernel void q4m_moe_act_p(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* ids [[buffer(2)]],
@@ -473,10 +541,13 @@ kernel void q4m_moe_act_p(device const uchar* sec4 [[buffer(0)]], device const S
     *(device float4*)(act + (ulong)entry * a.n_ff + b * 128 + lane * 4) = float4(v[0], v[1], v[2], v[3]);
 }
 
-kernel void q4m_moe_dn_p(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* plan [[buffer(2)]],
+// Two adjacent rows reuse the same activation loads. The host halves
+// the indirect grid only for complete tiles of eight output rows.
+template <int NR>
+kernel void qm_dn_plan(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* plan [[buffer(2)]],
                          device const float* act [[buffer(3)]], device float* ye [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
                          uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    const int row = int(gid.x) * 4 + int(tid >> 5);
+    const int row = NR * (int(gid.x) * 4 + int(tid >> 5));
     if (row >= a.n_embd) return;
     const int gi = int(gid.y);
     const int e = plan[QM_P_GEXP + gi];
@@ -486,24 +557,10 @@ kernel void q4m_moe_dn_p(device const uchar* sec4 [[buffer(0)]], device const Sx
     const SxDesc d = desc[a.layer_base + e];
     const int nsb = a.n_ff >> 8;
     device const uchar* rowp = sec4 + d.off + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
-    int xi[8];
-    float acc[8];
-    for (int i = 0; i < ne; ++i) { xi[i] = c + i; acc[i] = 0.0f; }
-    switch (ne) {
-        case 1: sk_dot_gn_code<1>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-        case 2: sk_dot_gn_code<2>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-        case 3: sk_dot_gn_code<3>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-        case 4: sk_dot_gn_code<4>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-        case 5: sk_dot_gn_code<5>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-        case 6: sk_dot_gn_code<6>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-        case 7: sk_dot_gn_code<7>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-        default: sk_dot_gn_code<8>(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc); break;
-    }
-    for (int i = 0; i < ne; ++i) {
-        const float v = simd_sum(acc[i]);
-        if (lane == 0) ye[(ulong)(c + i) * a.n_embd + row] = v;
-    }
+    qm_plan_group<true, NR>(ne, d.dn_code, rowp, nsb, act, a.n_ff, plan, c, lane, ye + c * a.n_embd + row, a.n_embd);
 }
+template [[host_name("q4m_moe_dn_p")]] kernel decltype(qm_dn_plan<1>) qm_dn_plan<1>;
+template [[host_name("q4m_moe_dn_p2")]] kernel decltype(qm_dn_plan<2>) qm_dn_plan<2>;
 
 // bo[t][d] = sum_k w[t][k] * ye[plan[QM_P_TOKENT + t * topk + k]][d] + sigmoid(sg[t]) * ysh[t][d] (bitwise identical to q4m_combine)
 kernel void q4m_combine_p(device const float* ye [[buffer(0)]], device const float* w [[buffer(1)]], device const int* plan [[buffer(2)]],

@@ -219,6 +219,9 @@
 static bool g_nv8211_main = false;
 #if defined(STRATA_GPU_METAL)
 namespace strata::metal_engine {
+int prompt_window_width(int64_t rows, int width);
+bool group_prompt_reads();
+bool mtp_prefill_prompt(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t prompt_len, std::string& err);
 void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
 void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
 #if defined(STRATA_GPU_METAL)  // loop-metal
@@ -16031,7 +16034,19 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!e.empty()) return false;
+            if (use_mtp && !batched) {
+#if defined(STRATA_GPU_METAL)
+                // Without reusable checkpoints, only the final draft attention window
+                // can be queried. Cached prompts can resume at earlier boundaries.
+                if (o.prompt_cache <= 0 && pp_from == 0 && pp_total == (int64_t) cur.size() && !sp.embd_rows) {
+                    if (!strata::metal_engine::mtp_prefill_prompt(nxt.data(), T, p0, pp_total, e)) return false;
+                } else
+#endif
+                {
+                    if (!mtp.prefill(R_rows, nxt.data(), T, p0, e)) return false;
+                }
+            }
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
@@ -22484,12 +22499,20 @@ int main(int argc, char** argv) {
                     explicit NoHeadSampling(strata::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
                     ~NoHeadSampling() { v.set_head_sampling(true); }
                 } no_head_sampling(ver);
-                std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
+                int prompt_width = S;
+#if defined(STRATA_GPU_METAL)
+                // Only the headless, fully committed prompt can use the extra
+                // rows. Keep the draft and verification window sizes intact.
+                if (!o.short_read_set && !sp.embd_rows && a == 0 && b == n - 1 &&
+                    use_mtp && !use_df2 && o.lookup_max_t <= 0)
+                    prompt_width = strata::metal_engine::prompt_window_width(b - a, S);
+#endif
+                std::vector<int32_t> win((size_t) prompt_width), outw((size_t) prompt_width), nxt((size_t) prompt_width);
                 pp_exact = true;   // between windows the session is exactly at `a`
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
-                    int T = (int) std::min<int64_t>(S, b - q);
+                    int T = (int) std::min<int64_t>(prompt_width, b - q);
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (o.lookup_max_t > 0) {
@@ -23552,6 +23575,20 @@ int main(int argc, char** argv) {
                 }
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
+#if defined(STRATA_GPU_METAL)
+                // The auto scheduler falls back to 1024 when it cannot borrow
+                // expert slots. Resident Metal owns its prompt buffers. Allow
+                // its explicit 4096-row setting through to the matrix kernels.
+                static const bool large_reads = [] {
+                    const char* v = std::getenv("STRATA_METAL_PROMPT_CHUNK");
+                    return v && std::string(v) == "4096" && !std::getenv("STRATA_METAL_PROMPT_MIN") &&
+                           !std::getenv("STRATA_METAL_PROMPT");
+                }();
+                if (large_reads && o.prefill_auto && !planned && !piped && !conc_read && req_imgs.empty() &&
+                    co_set.empty() && b0 - a0 > piece && strata::metal_engine::group_prompt_reads())
+                    piece = strata::program::metal_read_piece(piece, a0, b0, pp_next_check, o.prompt_cache_every,
+                                                              batch_on(), o.prompt_cache > 0);
+#endif
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);
                     const auto tq = Clock::now();

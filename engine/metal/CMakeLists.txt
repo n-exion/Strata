@@ -63,8 +63,6 @@ foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
   add_executable(${t} ${src})
   target_link_libraries(${t} PRIVATE mtl_rt)
-  # moe_tile_grid_test is a host test: no device, no model, nothing to load, so it is the one the others cannot be -
-  # registered with ctest, and it runs on a configured tree whether or not there is a Metal device to run on
   if(t STREQUAL "moe_tile_grid_test")
     add_test(NAME moe_tile_grid COMMAND moe_tile_grid_test)
   endif()
@@ -73,6 +71,25 @@ foreach(src ${STRATA_METAL_TESTS})
     add_test(NAME arena_budget COMMAND arena_budget_test)
   endif()
 endforeach()
+
+add_executable(batch_read_test ${STRATA_ROOT}/tests/program/batch_read_test.cpp)
+target_include_directories(batch_read_test PRIVATE ${STRATA_ROOT}/include)
+add_test(NAME batch_read_test COMMAND batch_read_test)
+
+# Model-free GPU checks. Keep host-only runners usable and avoid timing
+# interference between tests sharing a Metal device.
+function(strata_metal_parity name target)
+  add_test(NAME ${name} COMMAND ${target} ${ARGN})
+  set_tests_properties(${name} PROPERTIES LABELS "metal" RESOURCE_LOCK metal_gpu
+    SKIP_REGULAR_EXPRESSION "mtl: no Metal device" SKIP_RETURN_CODE 77 TIMEOUT 300)
+endfunction()
+foreach(target q4m_plan_parity gdn_parity gemv_parity gr_parity qsa_parity qsa_prompt_parity route_parity)
+  strata_metal_parity(${target} ${target})
+endforeach()
+strata_metal_parity(q4m_draft_parity q4m_plan_parity --draft)
+strata_metal_parity(q4m_prompt_parity q4m_plan_parity --prompt)
+strata_metal_parity(gr_q8_parity gr_parity)
+set_tests_properties(gr_q8_parity PROPERTIES ENVIRONMENT "GR_Q8=1")
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
 # the fork's ggml-quants.c (STRATA_FORK_GGML_SRC = the fork checkout's ggml/src) - no fork ggml build; without
@@ -95,8 +112,9 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME prompt_workspace_growth
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prompt_workspace.py"
       --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>" --runtime-core "$<TARGET_FILE:mtl_rt_core>"
+      --geometry-dir "${CMAKE_BINARY_DIR}/strata_geometry"
       --build-dir "${CMAKE_BINARY_DIR}/prompt-workspace-test")
-  set_tests_properties(prompt_workspace_growth PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  set_tests_properties(prompt_workspace_growth PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()
 
 if(STRATA_BUILD_HY4_FLASH_METAL)
@@ -256,6 +274,13 @@ endif()
 
 add_executable(strata ${S}/program/generate.cpp)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
+if(Python3_Interpreter_FOUND AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  # Point QWEN4_ULTRA_TEST_DIR at the local qwen4-35b-a3b directory to run.
+  add_test(NAME mtp_serve_parity COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/mtp_serve_parity.py" --ctest "$<TARGET_FILE:strata>")
+  set_tests_properties(mtp_serve_parity PROPERTIES LABELS "metal;model" RESOURCE_LOCK metal_gpu
+    SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
 # The hy4-flash family switch in generate.cpp is build-guarded; defining this takes it off the refusal path and onto
 # src/hy4flash_gguf/serve.cpp's request loop (opt-in: -DSTRATA_BUILD_HY4_FLASH_METAL=ON).  `strata --families` stays silent about
 # hy_v4_flash until STRATA_HY4_FLASH_RUNS is defined as well: setup and the launch catalog read that list.

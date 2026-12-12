@@ -8,6 +8,7 @@
 using strata::program::batch_read_piece;
 using strata::program::concurrent_read_off;
 using strata::program::ConcurrentReadSetup;
+using strata::program::metal_read_piece;
 using strata::program::piped_decode_budget_ms;
 using strata::program::piped_read_lead_in;
 using strata::program::piped_read_piece;
@@ -31,6 +32,23 @@ int main() {
     CHECK(batch_read_piece(true, false, true, false, 2048, 0) == 0);
     // a degenerate chunk never gives a zero piece
     CHECK(batch_read_piece(true, false, false, false, 0, 8) == 1);
+    CHECK(metal_read_piece(1024, 0, 8192, INT64_MAX, 0, true, false) == 1024);
+    // BYIELD before any slot has started decoding, with no scheduled checkpoint.
+    CHECK(metal_read_piece(1024, 0, 3075, INT64_MAX, 0, false, true) == 1024);
+    CHECK(metal_read_piece(1024, 0, 4096, INT64_MAX, 0, false, true) == 1024);
+    CHECK(metal_read_piece(1024, 0, 8192, 4096, 4096, false, true) == 1024);
+    CHECK(metal_read_piece(2048, 0, 8192, INT64_MAX, 0, false, false) == 2048);
+    CHECK(metal_read_piece(1024, 0, 1024, INT64_MAX, 0, false, false) == 1024);
+    CHECK(metal_read_piece(1024, 0, 8191, INT64_MAX, 0, false, false) == 4096);
+    CHECK(metal_read_piece(1024, 0, 8192, 4096, 4096, false, false) == 4096);
+    for (int64_t n : {1024, 2048, 3072, 4096}) {
+        CHECK(metal_read_piece(1024, 7, 7 + n + 1, INT64_MAX, 0, false, false) == 1024);
+        CHECK(metal_read_piece(1024, 7, 7 + n + 31, INT64_MAX, 0, false, false) == 1024);
+        CHECK(metal_read_piece(1024, 7, 7 + n + 32, INT64_MAX, 0, false, false) == 4096);
+    }
+    CHECK(metal_read_piece(1024, 7, 8199, 4096, 4096, false, false) == 1024);
+    CHECK(metal_read_piece(1024, 7, 8199, 4103, 2048, false, false) == 1024);
+    CHECK(metal_read_piece(1024, 7, 8199, 4103, 4096, false, false) == 4096);
     // a piece is always a multiple of the chunk
     for (int64_t c : {256, 1000, 2048, 4096})
         for (int64_t k : {1, 3, 8, 16}) CHECK(batch_read_piece(true, false, true, false, c, k) % c == 0);

@@ -17,7 +17,7 @@
 #include <vector>
 
 namespace {
-constexpr int HK = 16, HV = 48, CH = 10240, S = 128, GC = 32, NSC = 14;
+constexpr int HK = 16, HV = 48, CH = 10240, S = 128, GC = 32, NSC = 15;
 struct GdnPArgs { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 std::vector<int> ints(const char* s) {
@@ -70,7 +70,8 @@ int main(int argc, char** argv) {
                          {"gdn_scanr_4_8", HV * 4, 128}, {"gdn_scan_v", HV * 4, 256}, {"gdn_scan_1", HV * 4, 32},
                          {"gdn_scan_2", HV * 2, 64}, {"gdn_scan_4", HV, 128},
                          {"gdn_scanr_4_4", HV * 4, 128}, {"gdn_scanr_4_2", HV * 4, 128}, {"gdn_scanr_8_8", HV * 4, 256},
-                         {"gdn_scanr_8_4", HV * 4, 256}, {"gdn_scanr_2_8", HV * 4, 64}, {"gdn_scanr_2_4", HV * 4, 64}};
+                         {"gdn_scanr_8_4", HV * 4, 256}, {"gdn_scanr_2_8", HV * 4, 64}, {"gdn_scanr_2_4", HV * 4, 64},
+                         {"gdn_scanr_sh16", HV * 4, 128}};
     std::vector<mtl::Pipeline> scan;
     for (const Sv& v : svs) scan.push_back(cx.pipeline(lib, v.nm, std::string(v.nm) == "gdn_scan_v" || std::string(v.nm).find("scanr") != std::string::npos ? mtl::Constants().i(6, 0) : mtl::Constants()));
     mtl::Pipeline pcp = cx.pipeline(lib, "gdn_cprep"), pcs = cx.pipeline(lib, "gdn_cstate"), pco = cx.pipeline(lib, "gdn_cout"), pcp2 = cx.pipeline(lib, "gdn_cprep2"), pcs2 = cx.pipeline(lib, "gdn_cstate2");
@@ -238,9 +239,9 @@ int main(int argc, char** argv) {
     if (check) {
         std::printf("== numerical checks vs FP64 oracle (rel L2 / max-abs over max|ref|, per head)\n");
         for (int T : Ts) {
-            // the variants, each from st0, over tokens [0, T)
-            struct V { const char* name; int kind; };  // kind: 0..2 scanr IB 2/4/8, 10 chunked
-            for (V v : {V{"scanr_4", 1}, V{"chunked", 10}, V{"chunked2", 11}}) {
+            // The three row partitions have different floating-point reduction orders.
+            struct V { const char* name; int kind; };  // kind: 0..2 scanr IB 2/4/8, 10 and 11 chunked
+            for (V v : {V{"scanr_2", 0}, V{"scanr_4", 1}, V{"scanr_8", 2}, V{"chunked", 10}, V{"chunked2", 11}}) {
                 copy_st0(stX);
                 std::vector<mtl::Dispatch> ds;
                 v2 = v.kind == 11; if (v.kind >= 10) chunk_d(0, T, stX, o, ds); else scan_d(v.kind, 0, T, stX, o, ds); v2 = false;
@@ -262,9 +263,10 @@ int main(int argc, char** argv) {
         for (auto [A, B] : splits) {
             if (A + B > TMAX) continue;
             const char* nm[8] = {"chunk+chunk", "scan+chunk", "chunk+scan", "scan+scan", "chunk2+chunk2", "scan+chunk2", "chunk2+scan", "-"};
-            for (int m = 0; m < 8; ++m) {
+            // A second scan+scan would duplicate m=3 and leave v2 set
+            // when the timing loop expects three dispatches.
+            for (int m = 0; m < 7; ++m) {
                 v2 = m >= 4;
-                if (v2 && m == 7) continue;   // scan+scan has no chunked part
                 copy_st0(stX);
                 std::vector<mtl::Dispatch> d1, d2;
                 if (m % 4 == 0 || m % 4 == 2) chunk_d(0, A, stX, o, d1); else scan_d(1, 0, A, stX, o, d1);
@@ -279,19 +281,23 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        std::printf("== bitwise: gdn_scanr_4_8 / _4_4 / _4_2 / _8_8 / _2_8 o and state vs gdn_scanr_4\n");
+        std::printf("== bitwise: output and state vs the same row partition with a 16-token block\n");
         for (int T : Ts) {
             if (T > 16384) continue;
-            copy_st0(stX);
-            std::vector<mtl::Dispatch> d0; scan_d(1, 0, T, stX, o, d0); cx.run(d0);
-            std::vector<float> oref(o.as<float>(), o.as<float>() + (size_t)T * HV * S), sref(stX.as<float>(), stX.as<float>() + (size_t)S * HV * S);
-            for (int w : {3, 8, 9, 10, 12}) {
+            int previous = -1;
+            for (int w : {3, 8, 9, 14, 10, 11, 12, 13}) {
+                const int base = svs[w].tg == 128 ? 1 : svs[w].tg == 256 ? 2 : 0;
+                if (previous != base) {
+                    copy_st0(stRef);
+                    std::vector<mtl::Dispatch> d0; scan_d(base, 0, T, stRef, oRef, d0); cx.run(d0);
+                    previous = base;
+                }
                 copy_st0(stX);
                 std::memset(o.ptr, 0, (size_t)T * HV * S * 4);
                 std::vector<mtl::Dispatch> d1; scan_d(w, 0, T, stX, o, d1); cx.run(d1);
-                const bool eq = std::memcmp(o.ptr, oref.data(), oref.size() * 4) == 0 && std::memcmp(stX.ptr, sref.data(), sref.size() * 4) == 0;
+                const bool eq = std::memcmp(o.ptr, oRef.ptr, (size_t)T * HV * S * 4) == 0 && std::memcmp(stX.ptr, stRef.ptr, (size_t)S * HV * S * 4) == 0;
                 fails += !eq;
-                std::printf("T %5d %-14s %s\n", T, svs[w].nm, eq ? "BITWISE EQUAL" : "DIFFERS");
+                std::printf("T %5d %-14s vs %-12s %s\n", T, svs[w].nm, svs[base].nm, eq ? "BITWISE EQUAL" : "DIFFERS");
             }
         }
         std::printf("== fused scan+post vs pre/scanr_4/post: y rel L2, fp16 y mismatches, state rel L2\n");

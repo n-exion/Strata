@@ -41,13 +41,30 @@ int main() {
         a.n_tok = nt;
         a.topk = TK;
         a.n_expert = NE;
-        a.gx_gu = 1;
-        a.gx_dn = 1;
+        a.gx_gu = 256;
+        a.gx_dn = nt == 6 ? 256 : 512;
         mtl::Dispatch d;
         d.p = &p;
         d.args = {mtl::Arg::B(lg), mtl::Arg::B(ids), mtl::Arg::B(w), mtl::Arg::B(plan), mtl::Arg::V(a)};
         d.tg[0] = 512;
+        std::memset(plan.ptr, 0xff, plan.bytes);
         cx.run({d});
+        if (NE == 256) {
+            const std::vector<int> id_ref(ids.as<int>(), ids.as<int>() + nt * TK);
+            const std::vector<float> w_ref(w.as<float>(), w.as<float>() + nt * TK);
+            const std::vector<int> plan_ref(plan.as<int>(), plan.as<int>() + P_INTS);
+            std::memset(ids.ptr, 0xff, ids.bytes);
+            std::memset(w.ptr, 0xff, w.bytes);
+            std::memset(plan.ptr, 0xff, plan.bytes);
+            d.tg[0] = 256;
+            cx.run({d});
+            if (std::memcmp(ids.ptr, id_ref.data(), nt * TK * sizeof(int)) ||
+                std::memcmp(w.ptr, w_ref.data(), nt * TK * sizeof(float)) ||
+                std::memcmp(plan.ptr, plan_ref.data(), P_INTS * sizeof(int))) {
+                std::fprintf(stderr, "compact route differs at trial %d, %d tokens\n", trial, nt);
+                return 1;
+            }
+        }
         for (int t = 0; t < nt; ++t) {
             const float* l = lg.as<float>() + t * 512;
             float mx = -INFINITY;

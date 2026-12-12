@@ -39,7 +39,12 @@ inline MslLib lib_mtp_chain(const std::string& engine_dir) { return {{"quant.met
 // DFlash2
 inline MslLib lib_dflash2(const std::string& engine_dir) { return {{engine_dir + "/dflash2.metal"}, kNoQuantHeader}; }
 // the prompt on the matrix units: PromptGemm (window.cpp) and the prompt chain (prompt_chain.inc) share the lists
-inline MslLib lib_prompt(const std::string& kq) {
+inline MslLib lib_prompt(const std::string& kq, bool plan_only = false) {
+    // .strata runs the expert products in q4m_mm or q4m_moe. Only the
+    // routing plan and the weighted sum come from moe_mm in this path.
+    if (plan_only)
+        return {{"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "prompt.metal"},
+                geo::prelude() + kq + "#define STRATA_MM_PLAN_ONLY 1\n"};
     return {{"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "gemv.metal", "prompt.metal"}, geo::prelude() + kq};
 }
 inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoQuantHeader}; }

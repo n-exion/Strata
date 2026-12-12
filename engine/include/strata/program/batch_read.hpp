@@ -27,6 +27,20 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
+/// Resident Metal can combine four auto chunks in a single matrix pass.
+/// A tail under 32 rows uses decode windows and must remain a separate call.
+/// Keep the original polling cadence for active slots and for BYIELD.
+/// Even an idle slot can park a read when the prompt cache is enabled.
+/// This also preserves tail and periodic checkpoint boundaries.
+inline int64_t metal_read_piece(int64_t piece, int64_t first, int64_t end, int64_t next_check, int64_t interval,
+                                bool beside_slots, bool prompt_cache) {
+    if (beside_slots || prompt_cache || piece != 1024 || end - first <= piece) return piece;
+    const int64_t tail = (end - first) % piece;
+    if (tail > 0 && tail < 32) return piece;
+    if (next_check < end && ((next_check - first) % 4096 != 0 || interval % 4096 != 0)) return piece;
+    return 4096;
+}
+
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
     bool prefill_help = false;      ///< STRATA_PREFILL_HELP: the idle stage's help allocates on the read's thread

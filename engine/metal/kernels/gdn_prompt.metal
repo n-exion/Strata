@@ -166,7 +166,7 @@ constant int gdn_probe = is_function_constant_defined(GDN_PROBE) ? GDN_PROBE : 0
 // the rows of a column split over IB simdgroups (128 / IB rows a lane, fewer registers): grid (h_v * 4), IB * 32
 // threads; lane = column (32 columns a threadgroup); per token the IB partial dots are exchanged through threadgroup
 // memory (double-buffered: one barrier a token)
-template <int IB, int TB>
+template <int IB, int TB, bool Shuffle = false>
 kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* qn [[buffer(1)]],
                        device const float4* kn [[buffer(2)]], device const float* vc [[buffer(3)]],
                        device const float2* gb [[buffer(4)]], device const float* kq [[buffer(5)]],
@@ -179,7 +179,12 @@ kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* q
     threadgroup float vs[TB][32];
     threadgroup float4 gk[TB];   // gate, beta, kq
     const int h = int(tg.x) / 4, hk = h % int(a.h_k), hv = int(a.h_v), hkn = int(a.h_k);
-    const int j = (int(tg.x) % 4) * 32 + lane, i0 = sg * R;
+    // One SIMD group can cover eight columns with four lanes per
+    // column. Keep the same 32-row dot products and addition order.
+    static_assert(!Shuffle || IB == 4, "four lanes per column");
+    const int col = Shuffle ? sg * 8 + (lane & 7) : lane;
+    const int part = Shuffle ? lane >> 3 : sg;
+    const int j = (int(tg.x) % 4) * 32 + col, i0 = part * R;
     const int T = int(a.n_tok);
     const float scale = 1.0f / sqrt(float(S));
     float st[R];
@@ -192,7 +197,7 @@ kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* q
             const int tt = idx >> 5, w = idx & 31;
             qs[tt][w] = qn[((t0 + tt) * hkn + hk) * 32 + w];
             ks[tt][w] = kn[((t0 + tt) * hkn + hk) * 32 + w];
-            vs[tt][w] = vc[((t0 + tt) * hv + h) * S + (j - lane) + w];
+            vs[tt][w] = vc[((t0 + tt) * hv + h) * S + (j - col) + w];
             if (w == 0) {
                 const float2 g_b = gb[(t0 + tt) * hv + h];
                 gk[tt] = float4(g_b.x, g_b.y, kq[(t0 + tt) * hkn + hk], 0.0f);
@@ -212,18 +217,25 @@ kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* q
             }
             const float4 g_b = gk[tt];
             const float kqv = g_b.z;
-            const float v = vs[tt][lane];
+            const float v = vs[tt][col];
             float2 s = float2(ka, qa);
             if (gdn_probe != 1) {
-                red[slot][sg][lane] = s;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                s = red[slot][0][lane];
+                if (Shuffle) {
+                    float2 r = simd_shuffle(s, ushort(lane & 7));
 #pragma clang loop unroll(full)
-                for (int b = 1; b < IB; ++b) s += red[slot][b][lane];
+                    for (int b = 1; b < IB; ++b) r += simd_shuffle(s, ushort((lane & 7) + 8 * b));
+                    s = r;
+                } else {
+                    red[slot][sg][lane] = s;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    s = red[slot][0][lane];
+#pragma clang loop unroll(full)
+                    for (int b = 1; b < IB; ++b) s += red[slot][b][lane];
+                }
             }
             const float g = g_b.x;
             const float delta = (v - g * s.x) * g_b.y;
-            if (sg == 0) o[(t * hv + h) * S + j] = fma(g, s.y, delta * kqv) * scale;
+            if (part == 0) o[(t * hv + h) * S + j] = fma(g, s.y, delta * kqv) * scale;
             if (gdn_probe != 2)
 #pragma clang loop unroll(full)
             for (int w = 0; w < R4; ++w) {
@@ -329,6 +341,7 @@ template [[host_name("gdn_scan_4")]] kernel decltype(gdn_scan_t<4, 16>) gdn_scan
 template [[host_name("gdn_scanr_2")]] kernel decltype(gdn_scan_r<2, 16>) gdn_scan_r<2, 16>;
 template [[host_name("gdn_scanr_4")]] kernel decltype(gdn_scan_r<4, 16>) gdn_scan_r<4, 16>;
 template [[host_name("gdn_scanr_8")]] kernel decltype(gdn_scan_r<8, 16>) gdn_scan_r<8, 16>;
+template [[host_name("gdn_scanr_sh16")]] kernel decltype(gdn_scan_r<4, 16, true>) gdn_scan_r<4, 16, true>;
 template [[host_name("gdn_scanr_4_8")]] kernel decltype(gdn_scan_r<4, 8>) gdn_scan_r<4, 8>;
 template [[host_name("gdn_scanr_4_4")]] kernel decltype(gdn_scan_r<4, 4>) gdn_scan_r<4, 4>;
 template [[host_name("gdn_scanr_4_2")]] kernel decltype(gdn_scan_r<4, 2>) gdn_scan_r<4, 2>;

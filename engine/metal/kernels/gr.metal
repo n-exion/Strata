@@ -158,6 +158,26 @@ static inline void grd_acc_p(device const uchar* w, int nin, int ks, int KS, ush
     }
 }
 
+// Each lane reads its block in four contiguous SIMD loads from hc_pack_q8.
+// The four accumulators retain unit_combine<32>'s two even/odd pairs.
+static inline void gr_packed_dot(device const uchar* scales, device const uchar* data,
+                                 device const float* x, int stride, ushort lane, thread float* acc) {
+    const float scale = rdh(scales + 2 * lane);
+    char4 q[8];
+    for (int j = 0; j < 8; ++j)
+        q[j] = *(device const char4*)(data + (j / 2) * 256 + lane * 8 + (j % 2) * 4);
+    for (int t = 0; t < GR_NTOK; ++t) {
+        device const float2* v = (device const float2*)(x + t * stride);
+        float4 sum = 0;
+        for (int j = 0; j < 8; ++j) {
+            const char4 a = q[j / 2], b = q[j / 2 + 4];
+            const float4 w = float4(float2(j % 2 ? a.zw : a.xy), float2(j % 2 ? b.zw : b.xy));
+            sum = fma(w, float4(v[j], v[j + 8]), sum);
+        }
+        acc[t] += scale * (sum.x + sum.y) + scale * (sum.z + sum.w);
+    }
+}
+
 // FI: the inject rows' format (the Unsloth files: Q8_0 down, F32 inject); FI = F is the original kernel
 template <int SG, int KS, int F, int FI, int PF = 0>
 kernel void gr_down_f(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
@@ -176,7 +196,12 @@ kernel void gr_down_f(device const uchar* w_down [[buffer(0)]], device const uch
     const uint rb = uint(nin / fmt<F>::QK * fmt<F>::BB), rbi = uint(nin / fmt<FI>::QK * fmt<FI>::BB);
     float acc[8];
     for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
-    if (PF) {
+    if (PF == 2) {
+        // 8192 inputs, split over eight SIMD groups of 32 Q8_0 blocks.
+        device const uchar* w = row < 256 ? w_down + row * 8704 : w_inject + (row - 256) * 8704;
+        device const uchar* group = w + sg * 1088;
+        gr_packed_dot(group, group + 64, xn + (sg * 32 + lane) * 32, 8192, lane, acc);
+    } else if (PF) {
         if (rr < int(a.hc_lr)) grd_acc_p<F>(w_down + ulong(rr) * rb, nin, ks, KS, lane, xn, acc, notab);
         else grd_acc_p<FI>(w_inject + ulong(rr - int(a.hc_lr)) * rbi, nin, ks, KS, lane, xn, acc, notab);
     } else {
@@ -220,7 +245,13 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
     const int U = int(a.hc_lr) / UNIT;
     float acc[8];
     for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
-    if (PF) {
+    if (PF == 2) {
+        // Eight consecutive rows of 256 inputs. Each lane takes the
+        // same two blocks (li and li + 4) as the ordinary Q8_0 kernel.
+        device const uchar* group = w_up + ((c * n + d) / 8) * 2176;
+        for (int i = 0; i < 2; ++i)
+            gr_packed_dot(group + i * 64, group + 128 + i * 1024, lo + (li + 4 * i) * 32, 256, lane, acc);
+    } else if (PF) {
         // up to three units (U = 10 over 4 lanes) decoded before the first is combined; the per-token order is u = li, li + 4, li + 8
         constexpr int NU = GR_NU;
         float q[NU][UNIT];
@@ -286,6 +317,8 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
 GRD(8, 8) GRD(8, 4) GRD(4, 4) GRD(4, 2) GRD(16, 16) GRD(16, 8)
 template [[host_name("gr_up")]] kernel decltype(gr_up_f<T_BF16>) gr_up_f<T_BF16>;
 template [[host_name("gr_up_q8")]] kernel decltype(gr_up_f<T_Q8_0>) gr_up_f<T_Q8_0>;
+template [[host_name("gr_down_packed_q8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_Q8_0, 2>) gr_down_f<8, 8, T_Q8_0, T_Q8_0, 2>;
+template [[host_name("gr_up_packed_q8")]] kernel decltype(gr_up_f<T_Q8_0, 2>) gr_up_f<T_Q8_0, 2>;
 // the prefetching variants (the engine's default; STRATA_METAL_HCLD=0 keeps the originals above)
 template [[host_name("gr_downp_q8_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_Q8_0, 1>) gr_down_f<8, 8, T_Q8_0, T_Q8_0, 1>;
 template [[host_name("gr_downp_q8f_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_F32, 1>) gr_down_f<8, 8, T_Q8_0, T_F32, 1>;

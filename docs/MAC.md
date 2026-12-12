@@ -298,6 +298,8 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_PROMPT_GEMM=0` | A streaming Mac: no prompt GEMM kernels (they need macOS 26). Set by Strata on macOS below 26 |
 | `COOP_K4=0` | Skip the matrix-layout probe (it compiles a macOS 26 kernel); the M4 tile choice is used. Set by Strata on macOS below 26 |
 | `STRATA_METAL_PROMPT_CHUNK=N` | Prompt chunk size (default 2048 resident; see streaming above) |
+| `STRATA_METAL_HC_PACK=1` | On an M5 Max with Qwen4 Ultra in memory, pack compatible Q8 hyper-connection weights for decoding. Off by default. |
+| `STRATA_METAL_PROMPT_DENSE_MB=N` | On an M5 Max with Qwen4 Ultra in memory, cache converted prompt weights up to N MiB (0 to 4096, default 0). The engine limits this cache to available memory. |
 | `STRATA_METAL_MTP_Q8=0` | The draft layer's matrices in BF16 instead of Q8_0 |
 | `STRATA_METAL_MTP_CHAIN=0` | One GPU submission per draft step instead of one per round |
 | `STRATA_METAL_FUSE=0`, `STRATA_METAL_LAZY_FOLD=0` | Turn off two decode fusions (same tokens, slower) |

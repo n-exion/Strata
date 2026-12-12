@@ -5,7 +5,7 @@
 //   qsa_prep    per token t (cell pos0 + t): q heads rms_norm * q_norm, NEOX RoPE on 64 dims -> qcur;
 //               k rms_norm * k_norm, RoPE -> int8 KV append (fp16 scale per 64 = fp16(amax/127), rint, clamp);
 //               v -> int8 append; indexer q rms_norm * iq_norm, RoPE -> qidx.  The indexer KEYS (last
-//               threadgroup, all window tokens in order): raw tail [cell % 4]; on a block completion
+//               group along the x axis): raw tail [cell % 4]; on a block completion
 //               pooled[b] = rope(rms_norm(mean of the block's 4 raw keys) * ik_norm, pos of the block's first cell);
 //               cell 0 also sets dead = rms_norm(raw) * ik_norm (the tail block's key).
 //   qsa_score   per token, block b <= n_bid: sum over the 4 indexer heads of relu(qidx . key_b); key_b = pooled[b],
@@ -63,6 +63,8 @@ static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, floa
 }
 #endif
 
+constant bool QSA_POOL [[function_constant(46)]];
+constant bool qsa_pool = is_function_constant_defined(QSA_POOL) && QSA_POOL;
 constant int QSA_NTOK [[function_constant(3)]];
 // QSA_MROPE (function constant 24): interleaved M-RoPE (the vision path; strata/kernels/mrope.hpp, ggml IMROPE,
 // sections 11/11/10): buffer 20 of qsa_prep is a table int32 [cells][3] (t, h, w), and rotary pair i (0..31) of the row
@@ -143,7 +145,27 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     threadgroup float amax[8];
     const int r = int(tg.x);
     if (r == QSA_KEYS_ROW) {
-        // the indexer keys, every window token in order (only threadgroup (32, 0) works)
+        if (qsa_pool && !qsa_rows && (a.pos0 & 3) == 0 && a.n_tok >= 4) {
+            // An aligned prompt chunk owns complete blocks. Read each block directly
+            // from ikraw; only the final four keys survive in the circular tail.
+            const uint t = tg.y;
+            if (t + 4 >= a.n_tok && tid < ID)
+                tail[(t & 3) * ID + tid] = ikraw[t * ID + tid];
+            if (t == 0 && a.pos0 == 0) {
+                const float x = tid < ID ? ikraw[tid] : 0.0f;
+                const float o = norm_rope(x, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, 0, false, mtab);
+                if (tid < ID) dead[tid] = o;
+            }
+            if ((t & 3) == 3) {
+                const uint start = a.pos0 + t - 3;
+                device const float* x = ikraw + (t - 3) * ID;
+                const float mean = tid < ID ? (((x[tid] + x[ID + tid]) + x[2 * ID + tid]) + x[3 * ID + tid]) * 0.25f : 0.0f;
+                const float o = norm_rope(mean, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, a.pos_base + start, true, mtab);
+                if (tid < ID) pooled[(start >> 2) * ID + tid] = o;
+            }
+            return;
+        }
+        // Unaligned chunks can finish a block begun by the previous chunk.
         if (tg.y != 0) return;
         for (int t = 0; t < int(a.n_tok); ++t) {
             uint cell = a.pos0 + uint(t);

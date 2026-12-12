@@ -305,6 +305,33 @@ int main(int argc, char** argv) {
         fails += !ok;
         std::printf("attention + gate: rel L2 %.2e  %s\n", eo.l2(), ok ? "PASS" : "FAIL");
     }
+    // Prompt pooling must preserve both complete blocks and the tail consumed
+    // by the next window. Start from the same empty state for each path.
+    {
+        auto parallel = cx.pipeline(lib, "qsa_prep", mtl::Constants().b(24, mrope).b(46, true));
+        auto keys = [&](int first, bool fast) {
+            for (const auto* buf : {&tail, &dead, &pooled}) std::memset(buf->ptr, 0, buf->bytes);
+            auto d = prep(0, first);
+            if (fast) d.p = &parallel;
+            cx.run({d});
+            std::vector<uint8_t> bytes;
+            auto save = [&] {
+                for (const auto* buf : {&tail, &dead, &pooled})
+                    bytes.insert(bytes.end(), buf->as<uint8_t>(), buf->as<uint8_t>() + buf->bytes);
+            };
+            save();
+            auto next = prep(first, MAXT - first);
+            if (fast) next.p = &parallel;
+            cx.run({next});
+            save();
+            return bytes;
+        };
+        bool ok = true;
+        for (int first = 1; first < MAXT; ++first)
+            if (keys(first, true) != keys(first, false)) ok = false;
+        fails += !ok;
+        std::printf("prompt indexer keys (bitwise, split blocks): %s\n", ok ? "PASS" : "FAIL");
+    }
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }
