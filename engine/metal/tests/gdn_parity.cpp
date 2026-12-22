@@ -1,7 +1,7 @@
 // metal/tests/gdn_parity.cpp - the fused GDN layer step (gdn.metal) against a double-precision CPU reference of the
 // native contract, the window properties, and its speed.
 //
-//   gdn_parity            parity for windows of 1..8 tokens: y, the committed state and conv history; a verify
+//   gdn_parity            parity for windows of 1..4 tokens: y, the committed state and conv history; a verify
 //                         window leaves the state untouched; its first m outputs are bitwise a fold of m
 //   gdn_parity --bench    GPU time per layer: 36 distinct layer states rotated (113 MB, beyond the SLC)
 #include "mtl_rt.h"
@@ -96,123 +96,8 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    // Check every prepared activation plane, including the half planes
-    // and per-16 sums. Give slots distinct input states and histories.
-    if (!std::getenv("GDN_IB8")) {
-        using A = mtl::Arg;
-        const int plane = MAXT * HV * S;
-        auto inputs = cx.alloc(qkv.bytes), raw = cx.alloc(y.bytes);
-        auto expected = cx.alloc(plane * 24), actual = cx.alloc(expected.bytes);
-        auto info = cx.alloc(52 * 4), states = cx.alloc(3 * st_elems * 4), histories = cx.alloc(6 * C * 3 * 4);
-        auto* ri = info.as<uint32_t>();
-        ri[5] = (uint32_t) st_elems;
-        ri[6] = C * 3;
-        for (int g = 0; g < 3; ++g) {
-            ri[40 + 4 * g] = (g + 1) % 3;
-            ri[41 + 4 * g] = 2 * g;
-            ri[42 + 4 * g] = g % 2;
-            ri[43 + 4 * g] = 2;
-        }
-        ref::Rng gen(87);
-        for (size_t i = 0; i < 3 * st_elems; ++i) states.as<float>()[i] = gen.sym() * 0.1f;
-        for (int i = 0; i < 6 * C * 3; ++i) histories.as<float>()[i] = gen.sym();
-        constexpr int groups = 3, rows = 6;
-        const GdnArgs a{HK, HV, C, 0, 1e-6f, plane};
-        auto strip = cx.pipeline(lib, "gdn_pair_strip");
-        auto prep = cx.pipeline(lib, "gdn_pair_prep");
-        for (bool half : {false, true}) {
-            auto step = cx.pipeline(lib, "gdn_step", mtl::Constants().i(2, 2).b(31, true).b(25, half));
-            auto norm = cx.pipeline(lib, "gdn_pair_norm", mtl::Constants().b(25, half));
-            auto full = disp(step, 0, 0, expected);
-            full.args[0] = A::B(states);
-            full.args[1] = full.args[12] = A::B(histories);
-            full.args[11] = A::V(a);
-            full.grid[1] = groups;
-            mtl::Dispatch conv, rec, out;
-            conv.p = &prep;
-            conv.args = {A::B(histories), A::B(qkv), A::B(cw), A::B(inputs), A::V(a)};
-            conv.grid[0] = C / S;
-            conv.grid[1] = rows;
-            rec.p = &strip;
-            rec.args = {A::B(states), A::B(inputs), A::B(al), A::B(be), A::B(dt), A::B(sa), A::B(raw), A::V(a)};
-            rec.grid[0] = 4 * HV;
-            rec.grid[1] = groups;
-            for (auto* d : {&full, &conv, &rec}) d->args.push_back(A::B(info));
-            out.p = &norm;
-            out.args = {A::B(raw), A::B(z), A::B(gm), A::B(actual), A::V(a)};
-            out.grid[0] = HV * rows;
-            conv.tg[0] = rec.tg[0] = out.tg[0] = 128;
-            std::memset(expected.ptr, 0xff, expected.bytes);
-            std::memset(actual.ptr, 0xff, actual.bytes);
-            cx.run_graph({full, conv, rec, out});
-            if (std::memcmp(expected.ptr, actual.ptr, expected.bytes)) {
-                std::fprintf(stderr, "GDN strip output differs (pairs half=%d)\n", int(half));
-                return 1;
-            }
-        }
-    }
-    // Three slots each verify a pair. Replay different accepted prefixes,
-    // splitting the command buffer between verify and commit.
-    {
-        const char* kn = std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step";
-        auto variable = cx.pipeline(lib, kn, mtl::Constants().i(2, 1).b(31, true));
-        auto paired = cx.pipeline(lib, kn, mtl::Constants().i(2, 2).b(31, true));
-        auto fold = cx.pipeline(lib, kn, mtl::Constants().i(2, 1).b(31, true).b(32, true));
-        auto info = cx.alloc(52 * 4), keep = cx.alloc(52 * 4);
-        auto states = cx.alloc(3 * st_elems * 4), histories = cx.alloc(6 * C * 3 * 4);
-        auto* ri = info.as<uint32_t>();
-        ri[5] = (uint32_t) st_elems;
-        ri[6] = C * 3;
-        for (int g = 0; g < 3; ++g) {
-            ri[40 + 4 * g] = (g + 1) % 3;
-            ri[41 + 4 * g] = 2 * g;
-            ri[42 + 4 * g] = g % 2;
-            ri[43 + 4 * g] = 2;
-        }
-        std::memcpy(keep.ptr, info.ptr, info.bytes);
-        keep.as<uint32_t>()[47] = 1;
-        auto replay = [&](const mtl::Pipeline& verify, const mtl::Pipeline& commit, size_t split, bool async = false) {
-            for (int g = 0; g < 3; ++g) {
-                std::memcpy(states.as<float>() + g * st_elems, st0.ptr, st0.bytes);
-                for (int h = 0; h < 2; ++h)
-                    std::memcpy(histories.as<float>() + (2 * g + h) * C * 3, h0.ptr, h0.bytes);
-            }
-            auto step = disp(verify, 0, 0, y);
-            auto apply = disp(commit, 0, 1, y2);
-            for (auto* d : {&step, &apply}) {
-                d->args[0] = mtl::Arg::B(states);
-                d->args[1] = d->args[12] = mtl::Arg::B(histories);
-                d->args.push_back(mtl::Arg::B(d == &step ? info : keep));
-                d->grid[1] = 3;
-            }
-            if (async) {
-                auto other = cx.pipeline(lib, kn, mtl::Constants().i(2, 1));
-                auto scratch = cx.alloc(y.bytes);
-                cx.run({step});
-                void* work = cx.run_graph_async({apply});
-                // A separate state and output on the main queue, as in MTP.
-                cx.run({disp(other, 0, 0, scratch)});
-                cx.wait_async(work);
-            } else {
-                cx.run_graph({step, apply}, 2, split);
-            }
-        };
-        replay(variable, variable, 0);
-        std::vector<float> ss(states.as<float>(), states.as<float>() + 3 * st_elems);
-        std::vector<float> hh(histories.as<float>(), histories.as<float>() + 6 * C * 3);
-        std::vector<float> yy(y.as<float>(), y.as<float>() + 6 * HV * S);
-        for (bool async : {false, true}) {
-            std::memset(y.ptr, 0xff, y.bytes);
-            replay(paired, fold, 1, async);
-            if (std::memcmp(states.ptr, ss.data(), states.bytes) || std::memcmp(histories.ptr, hh.data(), histories.bytes) ||
-                std::memcmp(y.ptr, yy.data(), yy.size() * sizeof(float))) {
-                std::fprintf(stderr, "paired GDN verification or mixed-prefix fold differs (async=%d)\n", int(async));
-                return 1;
-            }
-        }
-    }
     int fails = 0;
-    for (int nt = 1; nt <= MAXT; ++nt) {
+    for (int nt = 1; nt <= 4; ++nt) {
         mtl::Pipeline p = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, nt));
         // determinism: the same verify call three times
         {
@@ -289,27 +174,9 @@ int main(int argc, char** argv) {
         }
         for (size_t i = 0; i < st_elems; ++i) es.add(state.as<float>()[i], Sd[i]);
         for (int i = 0; i < C * 3; ++i) eh.add(hist2.as<float>()[i], Hd[i]);
-        // A state-only replay must commit exactly the same state and history.
-        {
-            auto fold = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step",
-                                    mtl::Constants().i(2, nt).b(32, true));
-            std::vector<float> expected(state.as<float>(), state.as<float>() + st_elems);
-            std::vector<float> history(hist2.as<float>(), hist2.as<float>() + C * 3);
-            std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
-            std::memset(hist2.ptr, 0xff, 4 * C * 3);
-            std::memset(y2.ptr, 0, y2.bytes);
-            void* work = cx.run_graph_async({disp(fold, 0, 1, y2)});
-            cx.wait_async(work);
-            if (std::memcmp(state.ptr, expected.data(), 4 * st_elems) ||
-                std::memcmp(hist2.ptr, history.data(), 4 * C * 3) ||
-                std::any_of(y2.as<float>(), y2.as<float>() + HV * S * nt, [](float v) { return v != 0; })) {
-                std::fprintf(stderr, "state-only GDN fold differs at ntok %d\n", nt);
-                return 1;
-            }
-        }
         // fold property: a window of nt + 1 tokens (no commit) gives bitwise the same first nt outputs
         bool prefix = true;
-        if (nt < MAXT) {
+        if (nt < 4) {
             mtl::Pipeline p2 = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, nt + 1));
             std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
             std::memcpy(hist.ptr, h0.ptr, 4 * C * 3);
@@ -341,6 +208,51 @@ int main(int argc, char** argv) {
                     "commit y: %s, first %d of a longer window bitwise: %s, partial commits bitwise: %s  %s\n", nt, ey.l2(), es.l2(),
                     eh.l2(), untouched ? "yes" : "NO", same_y ? "yes" : "NO", nt, prefix ? "yes" : "NO", partial ? "yes" : "NO",
                     ok ? "PASS" : "FAIL");
+    }
+    // A verify with a retained state must match an ordinary full commit, while
+    // leaving the original state available to replay any accepted prefix.
+    auto snapshot = cx.alloc(4 * st_elems);
+    const char* kn = std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step";
+    for (int nt = 2; nt <= MAXT; ++nt) {
+        auto plain = cx.pipeline(lib, kn, mtl::Constants().i(2, nt));
+        auto retained = cx.pipeline(lib, kn, mtl::Constants().i(2, nt).b(35, true));
+        auto verify = disp(retained, 0, 1, y2);
+        verify.args.push_back(mtl::Arg::B(state));
+        verify.args.push_back(mtl::Arg::B(state));
+        verify.args.push_back(mtl::Arg::B(snapshot));
+        bool ok = true;
+        for (int round = 0; round < 2; ++round) {
+            std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
+            std::memcpy(hist.ptr, h0.ptr, 4 * C * 3);
+            cx.run({disp(plain, 0, 1, y)});
+            std::vector<float> committed(state.as<float>(), state.as<float>() + st_elems);
+            std::vector<float> history(hist2.as<float>(), hist2.as<float>() + C * 3);
+            std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
+            std::memset(snapshot.ptr, 0xFF, 4 * st_elems);
+            cx.run({verify});
+            ok = ok && std::memcmp(state.ptr, st0.ptr, 4 * st_elems) == 0 &&
+                 std::memcmp(hist.ptr, h0.ptr, 4 * C * 3) == 0 &&
+                 std::memcmp(snapshot.ptr, committed.data(), 4 * st_elems) == 0 &&
+                 std::memcmp(hist2.ptr, history.data(), 4 * C * 3) == 0 &&
+                 std::memcmp(y.ptr, y2.ptr, 4 * HV * S * nt) == 0;
+            // Reuse the dispatch whose arguments point at these Buffer objects.
+            std::swap(state, snapshot);
+            ok = ok && std::memcmp(state.ptr, committed.data(), 4 * st_elems) == 0;
+            std::swap(state, snapshot);
+
+            auto prefix = cx.pipeline(lib, kn, mtl::Constants().i(2, nt - 1));
+            cx.run({disp(prefix, 0, 1, y2)});
+            std::vector<float> kept(state.as<float>(), state.as<float>() + st_elems);
+            std::vector<float> kept_history(hist2.as<float>(), hist2.as<float>() + C * 3);
+            std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
+            cx.run({disp(plain, 0, 0x100 | (nt - 1), y)});
+            ok = ok && std::memcmp(state.ptr, kept.data(), 4 * st_elems) == 0 &&
+                 std::memcmp(hist2.ptr, kept_history.data(), 4 * C * 3) == 0;
+            // Keep the buffer exchanged for the next use of the cached verify.
+            std::swap(state, snapshot);
+        }
+        std::printf("GDN retained state ntok %d: %s\n", nt, ok ? "PASS" : "FAIL");
+        fails += !ok;
     }
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;

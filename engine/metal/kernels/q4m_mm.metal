@@ -13,9 +13,6 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
-constant bool QM_SINGLE_C [[function_constant(43)]];
-constant bool qm_single = is_function_constant_defined(QM_SINGLE_C) && QM_SINGLE_C;
-
 struct QmArgs { int layer_base; int n_embd; int n_ff; int hl; };   // hl: 0, or the padded row count: the fp16 residual of XS / HS (x - half(x)) sits hl rows after it, and each matmul runs on both halves
 
 static inline half qm_hsat(float v) { return half(clamp(v, -65504.0f, 65504.0f)); }
@@ -29,26 +26,10 @@ static inline void qm_w8(device const uchar* row, int k, threadgroup const uint*
     const int j = k & 255;
     const float eff = sk_eff(blk, j >> 6);
     device const uchar* pl = blk + 6;
-    // Both runs start on nibble pairs. Join the low and high bits
-    // before converting to float, with the same centering and scale.
-    if (qm_single && (CODE == 5 || CODE == 6)) {
-        half4 result[2];
-        for (int run = 0; run < 2; ++run) {
-            const int n = j + 16 * run;
-            const uint lo = *(device const ushort*)(pl + (n >> 1));
-            const uint hi = CODE == 5 ? uint(pl[128 + (n >> 3)]) >> (n & 4) : uint(pl[128 + (n >> 2)]);
-            for (int r = 0; r < 4; ++r) {
-                const uint high = (hi >> ((CODE == 5 ? 1 : 2) * r)) & (CODE == 5 ? 1u : 3u);
-                const uint v = ((lo >> (4 * r)) & 15u) | (high << 4);
-                result[run][r] = half((float(v) - (CODE == 5 ? 15.5f : 31.5f)) * eff);
-            }
-        }
-        a = result[0];
-        b = result[1];
-        return;
-    }
-    a = half4(qm_q4<CODE>(pl, j, tab) * eff);
-    b = half4(qm_q4<CODE>(pl, j + 16, tab) * eff);
+    const float4 fg0 = qm_q4<CODE>(pl, j, tab) * eff;
+    const float4 fg1 = qm_q4<CODE>(pl, j + 16, tab) * eff;
+    a = half4(qm_hsat(fg0.x), qm_hsat(fg0.y), qm_hsat(fg0.z), qm_hsat(fg0.w));
+    b = half4(qm_hsat(fg1.x), qm_hsat(fg1.y), qm_hsat(fg1.z), qm_hsat(fg1.w));
 }
 
 template <int CODE, int MS, int TN, int TK, int SG>
@@ -129,25 +110,21 @@ kernel void q4m_mm_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
                       ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup float ot[SG][16 * TN];
     threadgroup uint tab[QM_TAB];
+    qm_load_tab(tab, tid, SG * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
     const SxDesc d = desc[a.layer_base + e];
-    device const uchar* body = sec4 + d.off;
-    // The tile belongs to one expert. Only trits and E8P read tab.
-    if (!qm_single || d.gu_code == 1 || d.gu_code == 7) {
-        qm_load_tab(tab, tid, SG * 32);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const int hl = qm_single ? 0 : a.hl;
+    device const uchar* body = d.ptr;
     switch (d.gu_code) {
-        case 1: qm_gu_body<1, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
-        case 2: qm_gu_body<2, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
-        case 3: qm_gu_body<3, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
-        case 4: qm_gu_body<4, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
-        case 5: qm_gu_body<5, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
-        case 6: qm_gu_body<6, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
-        case 7: qm_gu_body<7, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
-        default: qm_gu_body<8, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab, ot[sg], lane); break;
+        case 1: qm_gu_body<1, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 2: qm_gu_body<2, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 3: qm_gu_body<3, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 4: qm_gu_body<4, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 5: qm_gu_body<5, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 6: qm_gu_body<6, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 7: qm_gu_body<7, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        default: qm_gu_body<8, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
     }
 }
 
@@ -232,25 +209,21 @@ kernel void q4m_mm_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
                       uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup uint tab[QM_TAB];
+    qm_load_tab(tab, tid, SG * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
     const SxDesc d = desc[a.layer_base + e];
-    device const uchar* w0 = sec4 + d.off + (ulong)d.dn_off;
-    // The tile belongs to one expert. Only trits and E8P read tab.
-    if (!qm_single || d.dn_code == 1 || d.dn_code == 7) {
-        qm_load_tab(tab, tid, SG * 32);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const int hl = qm_single ? 0 : a.hl;
+    device const uchar* w0 = d.ptr + (ulong)d.dn_off;
     switch (d.dn_code) {
-        case 1: qm_dn_body<1, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
-        case 2: qm_dn_body<2, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
-        case 3: qm_dn_body<3, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
-        case 4: qm_dn_body<4, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
-        case 5: qm_dn_body<5, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
-        case 6: qm_dn_body<6, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
-        case 7: qm_dn_body<7, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
-        default: qm_dn_body<8, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, hl, tab); break;
+        case 1: qm_dn_body<1, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 2: qm_dn_body<2, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 3: qm_dn_body<3, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 4: qm_dn_body<4, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 5: qm_dn_body<5, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 6: qm_dn_body<6, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 7: qm_dn_body<7, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        default: qm_dn_body<8, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
     }
 }
 

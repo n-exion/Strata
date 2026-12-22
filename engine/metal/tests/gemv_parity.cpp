@@ -20,91 +20,6 @@
 namespace {
 
 struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
-
-// The Qwen4 router and shared gate use the same F32 weights for every
-// token. Check both grid layouts, including the router's unused padding.
-bool token_grid_parity(mtl::Context& cx, int lib) {
-    constexpr uint32_t n = 2048, max_t = 8;
-    const char* name = "gemv_0_32_1_4_1";
-    auto w = cx.alloc(256 * n * 4), x = cx.alloc(max_t * n * 4);
-    auto y = cx.alloc(max_t * 512 * 4), ref_y = cx.alloc(y.bytes);
-    ref::Rng rng(43);
-    for (size_t i = 0; i < 256 * n; ++i) w.as<float>()[i] = rng.sym();
-    for (size_t i = 0; i < max_t * n; ++i) x.as<float>()[i] = rng.sym();
-    for (uint32_t rows : {1u, 32u, 256u}) {
-        const uint32_t stride = rows == 256 ? 512 : rows;
-        auto grid = cx.pipeline(lib, name, mtl::Constants().i(0, 1).u(10, 0).u(11, n).u(12, stride));
-        for (int t = 2; t <= (int) max_t; ++t) {
-            auto regular = cx.pipeline(lib, name, mtl::Constants().i(0, t));
-            GemvArgs a{n, rows, (uint32_t) t, 4 * n, n, stride};
-            std::memset(y.ptr, 0xff, y.bytes);
-            std::memset(ref_y.ptr, 0xff, ref_y.bytes);
-            mtl::Dispatch d;
-            d.p = &regular;
-            d.grid[0] = (rows + 3) / 4;
-            d.tg[0] = 128;
-            d.args = {mtl::Arg::B(w), mtl::Arg::B(x), mtl::Arg::B(x), mtl::Arg::B(ref_y), mtl::Arg::V(a)};
-            cx.run({d});
-            d.p = &grid;
-            d.grid[1] = t;
-            d.args[3] = mtl::Arg::B(y);
-            cx.run({d});
-            if (!std::isfinite(y.as<float>()[(t - 1) * stride + rows - 1]) || std::memcmp(y.ptr, ref_y.ptr, y.bytes)) {
-                std::fprintf(stderr, "F32 token grid differs for %u rows, %d tokens\n", rows, t);
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// The MTP hidden projection reads [token][stream][d] and writes
-// [stream][token][d]. Check the padding and every possible row count.
-bool mtp_hidden_parity(mtl::Context& cx, int lib) {
-    constexpr uint32_t n = 2048, hc = 4, max_t = 8;
-    const char* name = "gemv_8_16_1_4_1";
-    const uint32_t rb = (uint32_t) ref::row_bytes(ref::Q8_0, n);
-    auto w = cx.alloc(n * rb), x = cx.alloc(max_t * hc * n * sizeof(float));
-    auto packed = cx.alloc(x.bytes), y = cx.alloc(x.bytes), ref_y = cx.alloc(x.bytes);
-    ref::Rng rng(73);
-    std::vector<float> row(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        for (float& v : row) v = rng.sym();
-        ref::quantize_q8_0(row.data(), n, w.as<uint8_t>() + i * rb);
-    }
-    for (uint32_t i = 0; i < max_t * hc * n; ++i) x.as<float>()[i] = rng.sym();
-    for (uint32_t t = 0; t < max_t; ++t)
-        for (uint32_t c = 0; c < hc; ++c)
-            std::memcpy(packed.as<float>() + (c * max_t + t) * n,
-                        x.as<float>() + (t * hc + c) * n, n * sizeof(float));
-    auto grid = cx.pipeline(lib, name, mtl::Constants().i(0, hc).u(10, 0).u(11, hc * n).u(12, n));
-    for (uint32_t t = 1; t <= max_t; ++t) {
-        auto regular = cx.pipeline(lib, name, mtl::Constants().i(0, t));
-        std::memset(y.ptr, 0xff, y.bytes);
-        std::memset(ref_y.ptr, 0xff, ref_y.bytes);
-        mtl::Dispatch d;
-        d.grid[0] = n / 8;
-        d.tg[0] = 128;
-        d.p = &regular;
-        for (uint32_t c = 0; c < hc; ++c) {
-            const size_t off = c * max_t * n * sizeof(float);
-            GemvArgs a{n, n, t, rb, n, n};
-            d.args = {mtl::Arg::B(w), mtl::Arg::B(packed, off), mtl::Arg::B(packed), mtl::Arg::B(ref_y, off), mtl::Arg::V(a)};
-            cx.run({d});
-        }
-        GemvArgs a{n, n, hc, rb, n, max_t * n};
-        d.p = &grid;
-        d.grid[1] = t;
-        d.args = {mtl::Arg::B(w), mtl::Arg::B(x), mtl::Arg::B(x), mtl::Arg::B(y), mtl::Arg::V(a)};
-        cx.run({d});
-        if (!std::isfinite(y.as<float>()[((hc - 1) * max_t + t) * n - 1]) || std::memcmp(y.ptr, ref_y.ptr, y.bytes)) {
-            std::fprintf(stderr, "MTP hidden projection differs for %u tokens\n", t);
-            return false;
-        }
-    }
-    return true;
-}
-
 struct Cfg { int L, R, S, K; };
 const std::vector<Cfg> kCfgs = {{32, 1, 4, 1}, {32, 2, 4, 1}, {16, 1, 4, 1}, {16, 2, 4, 1}, {8, 1, 4, 1},
                                 {8, 2, 4, 1},  {4, 2, 4, 1},  {4, 1, 4, 1},  {32, 1, 4, 4}, {32, 2, 4, 2},
@@ -255,8 +170,6 @@ int main(int argc, char** argv) {
         return fails ? 1 : 0;
     }
     if (!bench) {
-        if (!token_grid_parity(cx, lib)) return 1;
-        if (!mtp_hidden_parity(cx, lib)) return 1;
         int fails = 0;
         for (int t : {ref::F32, ref::BF16, ref::Q8_0, ref::Q4_0, ref::Q5_0, ref::IQ4_NL, ref::IQ4_XS, ref::Q2_0, ref::IQ3_XXS, ref::IQ3_S,
                       ref::Q2_K, ref::Q3_K, ref::Q4_K, ref::Q5_K, ref::Q6_K, ref::NVFP4}) {

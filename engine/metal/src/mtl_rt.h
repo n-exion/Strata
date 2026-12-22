@@ -138,7 +138,6 @@ public:
     int gpu_core_count() const;                  // Apple Silicon GPU core count via IORegistry (0 if unknown)
     uint64_t physical_memory_bytes() const;      // Total host unified memory (hw.memsize)
     uint64_t recommended_working_set() const;
-    uint64_t current_allocated() const;   // live Metal resources, excluding buffers already released
     uint64_t max_buffer_length() const;
     // Opt-in macOS 15+ MTLResidencySet attached to the command queue (zero effect unless called).
     void enable_residency_set();
@@ -168,13 +167,24 @@ public:
     // compile() that returns -1 (the compiler's message in *why) on a failure instead of ending the process
     int compile_try(const std::vector<std::string>& files, const std::string& prelude, bool fast_math, std::string* why);
     Pipeline pipeline(int lib, const std::string& fn, const Constants& c = {});
+    void flush_archives();   // persist any updated MTLBinaryArchive caches to disk
 
     Buffer alloc(size_t bytes);                  // shared storage, zeroed
-    Buffer try_alloc_output(size_t bytes);       // uninitialized, returns an empty buffer on failure
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     // the same, also when bytes > maxBufferLength: then overlapping chunks, each holding any range of up to
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)
     Buffer wrap(void* page_aligned, size_t bytes, size_t max_span);
+    // the same no-copy wrap, left out of allocated(): for a mapping whose pages commit only as they are written, so
+    // the budget sees what is resident (the footprint), not the whole reservation
+    Buffer wrap_map(void* page_aligned, size_t bytes);
+    // a buffer the kernels reach through an address table, not a binding: its GPU address, and whether every encoder
+    // marks it used (useResource) so its pages are resident while a command buffer runs
+    uint64_t gpu_address(const Buffer& b) const;
+    uint64_t gpu_address(const Buffer& b, size_t offset) const;
+    void keep_resident(const Buffer& b, bool on);
+    // an alloc() buffer macOS may empty under pressure (volatile) or not; true when it was emptied
+    bool set_volatile(const Buffer& b, bool v);
+    bool emptied(const Buffer& b);
     // only the given [begin, end) byte ranges (page-aligned, ascending, each up to maxBufferLength), bound by their
     // offsets from the start of p: what lies between them is never wrapped, so it stays out of the GPU's working set
     Buffer wrap_ranges(void* page_aligned, const std::vector<std::pair<size_t, size_t>>& ranges);
@@ -188,12 +198,9 @@ public:
     void split_runs();   // commit the batched dispatches as their own command buffer, without waiting
     void flush_runs();   // commit and wait for the dispatches batched since the last flush
     double run(const std::vector<Dispatch>& ds, int reps = 1, bool concurrent = false, bool barrier_between = false);
-    // A dependency graph in a concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
+    // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
-    // count limits profiling to a prefix. A nonzero submit_after sends the first part
-    // to the same queue at the next barrier while the CPU encodes the rest.
-    // Split submission requires tracked resources for cross-buffer dependencies.
-    double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1, size_t submit_after = 0);
+    double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1);   // count: only the first `count` dispatches (the step profile's prefixes)
     // run_graph on a SECOND queue, committed without waiting: the GPU may overlap it with work on the main queue (the two must touch
     // different buffers).  Returns a token; wait_async(token) blocks until it has completed (returns its GPU time in seconds).
     void* run_graph_async(const std::vector<Dispatch>& ds);

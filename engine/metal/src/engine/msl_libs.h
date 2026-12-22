@@ -23,9 +23,12 @@ struct MslLib {
 inline const char* kNoQuantHeader = "#define NO_GGML_COMMON 1\n";
 
 // the decode window
-inline MslLib lib_core(bool f16, const std::string& kq) {
-    return {{"quant.metal", "units.metal", "moe.metal", "gemv.metal", "router.metal", "gr.metal", "gr2.metal", "glue.metal"},
-            geo::prelude() + (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) + kq};
+inline MslLib lib_core(bool f16, const std::string& kq, bool kqp_metal = false) {
+    std::vector<std::string> files = {"quant.metal", "units.metal", "moe.metal", "gemv.metal", "router.metal", "gr.metal", "gr2.metal", "glue.metal"};
+    if (kqp_metal) files.push_back("vhead_bitplane.metal");
+    return {std::move(files),
+            geo::prelude() + (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) +
+                (kqp_metal ? std::string("#define STRATA_KQP_METAL_ON 1\n#include <metal_simdgroup_matrix>\n") : std::string()) + kq};
 }
 inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoQuantHeader}; }
 inline MslLib lib_qsa() { return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoQuantHeader}; }
@@ -39,12 +42,7 @@ inline MslLib lib_mtp_chain(const std::string& engine_dir) { return {{"quant.met
 // DFlash2
 inline MslLib lib_dflash2(const std::string& engine_dir) { return {{engine_dir + "/dflash2.metal"}, kNoQuantHeader}; }
 // the prompt on the matrix units: PromptGemm (window.cpp) and the prompt chain (prompt_chain.inc) share the lists
-inline MslLib lib_prompt(const std::string& kq, bool plan_only = false) {
-    // .strata runs the expert products in q4m_mm or q4m_moe. Only the
-    // routing plan and the weighted sum come from moe_mm in this path.
-    if (plan_only)
-        return {{"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "prompt.metal"},
-                geo::prelude() + kq + "#define STRATA_MM_PLAN_ONLY 1\n"};
+inline MslLib lib_prompt(const std::string& kq) {
     return {{"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "gemv.metal", "prompt.metal"}, geo::prelude() + kq};
 }
 inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoQuantHeader}; }
