@@ -25,6 +25,22 @@ Intel engines are unchanged.
 32 GB and an M1 Max with 34 GB, where the experts stream from the SSD. Other chips are untested, and reports help
 ([COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md)).
 
+## Muse-Glimmer 1.5 30B from source
+
+Use the GGUF weights for Strata. You can keep a separate Muse Inference installation and its ExecuTorch files.
+With CMake and the Apple Command Line Tools installed, run these commands from the checkout.
+The first command builds the Metal engine and prepares the text model and DFlash drafter.
+The second starts the server on this Mac.
+
+```sh
+./setup.sh --family glimmer --model GSQ-RCO-IQ3_S --build --context 131072 --parallel 4 --mtp on --vision no --port 18001 --no-browser --yes
+sh terminal/run-glimmer-gsq-rco-iq3_s.sh
+```
+
+Open <http://127.0.0.1:18001/> for chat or use <http://127.0.0.1:18001/v1> for the API.
+To reuse your own model, add `--gguf-dir` followed by the path of the GGUF file to the first command.
+Keep the DFlash file beside it. If the standalone Metal compiler is missing, the engine compiles its embedded shaders at startup.
+
 ## What you need
 
 - **An Apple Silicon Mac (M1 or newer).**

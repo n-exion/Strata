@@ -116,14 +116,22 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
         caps_.has_bfloat16 = (caps_.apple_family >= 9);
         caps_.has_simdgroup_mm = (caps_.apple_family >= 7);
 
-        // Load embedded precompiled .metallib directly from memory
+        NSError* lerr = nil;
+#ifdef GLIMMER_RUNTIME_MSL
+        NSString* source = [[NSString alloc] initWithBytes:kGlimmerMetallibBytes
+                                                  length:kGlimmerMetallibSize
+                                                encoding:NSUTF8StringEncoding];
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_1;
+        impl_->lib = [impl_->dev newLibraryWithSource:source options:options error:&lerr];
+#else
         dispatch_data_t ddata = dispatch_data_create(
             kGlimmerMetallibBytes, kGlimmerMetallibSize, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError* lerr = nil;
         impl_->lib = [impl_->dev newLibraryWithData:ddata error:&lerr];
+#endif
         if (!impl_->lib) {
             std::string msg = lerr ? std::string(lerr.localizedDescription.UTF8String) : "unknown";
-            throw std::runtime_error("MetalCtx: failed to load embedded metallib: " + msg);
+            throw std::runtime_error("MetalCtx: failed to load embedded shaders: " + msg);
         }
 
         // Open or create persistent MTLBinaryArchive disk cache for instant warm startup

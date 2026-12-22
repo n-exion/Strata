@@ -62,6 +62,7 @@ build-vision-cuda12.bat
 
 # terminal/setup.py outputs (engine, downloads) and release builds
 /terminal/engine/
+/terminal/engine-glimmer/
 /terminal/engine-sycl/
 /engine-sycl/
 /terminal/engine-feed/
